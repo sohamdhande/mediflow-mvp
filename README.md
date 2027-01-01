@@ -1,0 +1,118 @@
+# MediFlow Purchase Scanner (v0.2)
+
+A page-aware, multi-invoice pharmaceutical purchase scanner built for wholesale medical agencies (1–5 users).
+It separates multiple suppliers automatically, persists every invoice and photograph in SQLite, validates financial math with Python `Decimal`, requires operator approval before export, and outputs exact CSV/Excel-derived MediVision templates.
+
+## Architecture Overview
+
+| Module | Responsibility |
+| --- | --- |
+| `backend/config.py` | Centralized environment settings (Groq, Z.ai, NVIDIA or OpenAI provider, model, batch limits, timeouts, paths). |
+| `backend/db.py` & `migrations/001_initial.sql` | SQLite (WAL mode, foreign keys) persistence for sessions, photos, invoice groups, headers, pages, extraction batches, medicine items, suppliers, templates, validation issues, approvals, and exports. |
+| `backend/schemas.py` | Strict Pydantic v2 schemas for Stage 2/3 identity, Stage 4 medicine rows, and all REST requests. |
+| `backend/preprocess.py` | Stage 1: EXIF correction, local OCR orientation, RGBA→white compositing, SHA-256 duplicate detection, autocontrast/sharpness enhancement, preserving both original and enhanced files. |
+| `backend/prompts.py` | Independent page classification/identity prompt and conservative multi-line medicine extraction prompt. |
+| `backend/ai_client.py` | Cloud API client with exponential backoff, rate-limit handling, JSON fence stripping, and single-pass JSON syntax repair. |
+| `backend/grouping.py` | Deterministic invoice identity grouping engine (never merges conflicting GSTINs/invoice numbers, flags missing identities, attaches continuation pages only with evidence). |
+| `backend/dedup.py` | Deterministic duplicate row flagging (never deduplicates only by medicine name; never silently deletes rows). |
+| `backend/validation.py` | Python `Decimal` validation engine (identity, completeness, missing pages, quantities, GST sums, header total reconciliation, duplicate invoice history check). |
+| `backend/csv_engine.py` | Multi-template `.csv` and `.xlsx` parser, supplier product-code lookup, leading-zero/decimal formatting, preview, and archived export generation. |
+| `backend/pipeline.py` | Orchestrates session creation, Stage 2/3 grouping, batch-level replacement retries, manual split/move/merge/reorder, and validation refresh. |
+| `backend/auth.py` | Salted `scrypt` password hashing, `HttpOnly` expiring server-side sessions, brute-force rate limiting, CSRF same-origin verification, and security headers. |
+
+## Quick Start
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+# Add GROQ_API_KEY and AUTH_USERS_JSON (generate user hashes with: python -m backend.hash_password)
+uvicorn backend.app:app --reload --host 127.0.0.1 --port 8000
+```
+
+Open `http://127.0.0.1:8000` and sign in.
+
+## Scan accuracy and review
+
+- Install Tesseract with English data for local orientation checks (macOS `brew install tesseract`, included in Docker). The scanner compares reading directions for large images when upright text is unclear. This adds local processing time. Only the enhanced copy rotates. If Tesseract is unavailable or inconclusive, inspect the page direction in the viewer. Start a new scan to reprocess old photos.
+- For best results photograph one whole sheet at a time. Keep the table straight, fill the frame and include all page edges. Use the full-size source links to check small print.
+- The single-pass model reports a visible row count separately from its rows. The app compares that count with saved items and flags discontinuous serials within pages. These checks cannot catch every omission. Check both pages if a row crosses a page break.
+- Totals, rate calculations, suspicious batch dates and ambiguous quantities require review. Line and explicit round-off differences over ₹0.02 are flagged. Without a printed round-off, invoice reconciliation allows ₹0.50. Some layouts print pre-tax net values or additional deductions. Verify against the source and confirm only when the values are correct.
+- Approval requires resolving each open issue. Invalid numbers and blank paid or printed quantity fields used by the selected template must be fixed or remapped before approval. The app never assumes a printed quantity is paid. Confirm the preview before exporting.
+
+## Cloud provider selection
+
+Set one `AI_PROVIDER` in the server's `.env`, add its corresponding key, and restart the server. The scanner shows the configured model. Provider selection is explicit. A quota error never forwards an invoice to another service.
+
+| AI_PROVIDER | Model | Credential | Use |
+| --- | --- | --- | --- |
+| `groq` | `qwen/qwen3.8-27b` by default | `GROQ_API_KEY` | Existing default |
+| `zai` | `glm-4.6v-flash` | `ZAI_API_KEY` | [Standard API key](https://z.ai/manage-apikey/apikey-list) and [account limits](https://z.ai/manage-apikey/rate-limits). Confirm [pricing](https://docs.z.ai/guides/overview/pricing) before use. |
+| `nvidia` | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` | `NVIDIA_API_KEY` | [NVIDIA hosted trial](https://build.nvidia.com/) for internal evaluation using synthetic, non-confidential data only |
+| `openai` | `gpt-4o` by default | `OPENAI_API_KEY` | Existing optional provider. Usage charges may apply. |
+
+Check the selected service's terms and data controls before uploading business records. Z.ai's [API terms](https://docs.z.ai/legal-agreement/terms-of-use) prohibit HIPAA-regulated data. The [NVIDIA trial terms](https://assets.ngc.nvidia.com/products/api-catalog/legal/NVIDIA%20API%20Trial%20Terms%20of%20Service.pdf) restrict production use and confidential, financial, and personal information.
+
+Automatic scans use one request per unique photo by default on Z.ai and NVIDIA, and on Groq when `AI_IMAGES_PER_REQUEST=1`. The server groups pages and assigns row sources after receiving the results. Retries and JSON repair may add calls. Classification-only uploads and the legacy route retain their separate flows. Set `AI_SINGLE_PASS=false` to use separate classification and extraction, particularly if the combined output exceeds the provider budget. Z.ai and NVIDIA have separate output settings, `ZAI_MAX_COMPLETION_TOKENS` and `NVIDIA_MAX_COMPLETION_TOKENS`, both defaulting to 8192.
+
+## AI throughput and recovery
+
+MediFlow runs up to `AI_MAX_CONCURRENCY=2` requests at once across all users in one server process. The limit is clamped to 1–6. Independent requests can finish in any order. Headers and medicine rows are merged in page order. The automatic scan reuses one HTTP client across classification and extraction.
+
+- `AI_IMAGES_PER_REQUEST` sets the number of images in each provider call (1–3). Start with one for dense tables or small completion budgets. Larger batches reduce round trips if the full JSON fits.
+- Set `AI_MAX_CONCURRENCY=1` if your account hits frequent rate limits. Raising concurrency cannot raise a provider quota. Restart the server after changing these settings.
+- Truncated output is flagged. Check the token allowance before retrying. A smaller image batch setting applies to newly created batches.
+- Open a failed scan in history to retry grouping. Previously classified photos in that scan are reused. Once groups exist, start a fresh scan to reclassify. This protects saved edits and approvals.
+- Extraction retries only pending and failed batches. Cancelling discards late results. A provider may still charge for requests already sent. A server restart marks interrupted work for retry.
+- After editing an invoice or changing its export mapping, approve it again before downloading the CSV.
+
+## Adding or Rotating Users
+
+```bash
+python -m backend.hash_password
+```
+
+Merge the printed JSON entry into `AUTH_USERS_JSON` in `.env` and restart the server. Plaintext passwords are never stored.
+
+## Running Automated Tests
+
+```bash
+python -m pip install pytest
+python -m pytest -q
+```
+
+Run the offline benchmark with `python tests/benchmark_pipeline.py`. It uses a temporary database, synthetic pages, and 100 ms of simulated latency per call. It times classification through validation, excluding upload and preprocessing.
+
+The manual two-stage integration test sends the supplied photos to the configured cloud provider. Use synthetic samples and check the selected provider first.
+
+```bash
+python tests/live_groq_test.py path/to/page1.jpg path/to/page2.jpg
+```
+
+## Deployment & Backup Notes
+
+- Run behind HTTPS with `AUTH_COOKIE_SECURE=true`.
+- Persist the `./data` directory (`mediflow.db`, `photos/`, `exports/`) on a durable volume.
+- **Scan history → Backup database** (`GET /api/backup/db`) downloads a consistent SQLite snapshot. Back up photos and exports separately.
+- Startup automatically upgrades the database with an indexed lookup for duplicate invoices. Keep a copy of existing data before deploying upgrades.
+- Use a single server worker. Login sessions, provider concurrency limits, and startup recovery assume one process.
+
+## Important Limitations
+
+- Pipeline tests use simulated provider responses. Orientation checks and validation replays do not measure model accuracy. Evaluate each provider with the same independently reviewed, authorized samples and include failed scans in the results.
+- Perspective/quadrilateral document cropping is intentionally skipped in Stage 1 so table columns are never accidentally clipped.
+
+### Score a saved scan offline
+
+Run `python tests/score_scan.py SESSION_ID data/scan-reference.json` from the project root. The command reads the local database in read-only mode. Keep the reference private in the ignored data directory. Use a JSON object keyed by each original photo's SHA-256 hash, then its printed row numbers, then the fields to compare.
+
+```json
+{
+  "replace-with-original-sha256": {
+    "1": {"invoice_quantity": "12", "expiry_date": "JUN-28", "batch_number": "001A"}
+  }
+}
+```
+
+Only the listed fields are scored. Compare unedited sessions using identical photos and check the reference against the source first. This measures saved row transcription, including any operator edits, and requires printed serials. Missing or ambiguous serials count as misses for every listed field. Unexpected rows are reported separately. Numeric fields compare as decimals and text compares without case or outer whitespace. A different date format counts as a mismatch.

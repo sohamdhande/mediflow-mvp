@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#10251f">
+  <title>Sign in — MediFlow Purchase Scanner</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/static/icons/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/theme.js"></script>
+</head>
+<body class="login-body">
+  <main class="login-shell">
+    <section class="login-brand-panel" aria-hidden="true">
+      <div class="brand">
+        <div class="brand-mark">M</div>
+        <div>
+          <div class="brand-name">MediFlow</div>
+          <div class="brand-sub">WHOLESALE TOOLS</div>
+        </div>
+      </div>
+      <div class="login-hero">
+        <div class="eyebrow login-eyebrow">AUTHORIZED ACCESS ONLY</div>
+        <h1>Purchase scanning, locked to your team.</h1>
+        <p>Capture multi-page pharmaceutical invoices, verify batch and tax lines, and export clean MediVision CSVs inside a protected workspace.</p>
+      </div>
+      <div class="login-security-notes">
+        <div><span class="dot"></span><span>Salted scrypt password hashing</span></div>
+        <div><span class="dot"></span><span>HttpOnly expiring server sessions</span></div>
+        <div><span class="dot"></span><span>Automatic brute-force rate limiting</span></div>
+      </div>
+    </section>
+
+    <section class="login-form-panel">
+      <button class="theme-toggle login-theme-toggle" data-theme-toggle type="button" aria-label="Toggle theme" title="Toggle theme"><span class="theme-ico">☾</span></button>
+      <div class="login-card">
+        <div class="login-mobile-brand">
+          <div class="brand-mark">M</div>
+          <div class="brand-name">MediFlow</div>
+        </div>
+        <div class="eyebrow">SIGN IN</div>
+        <h2>Welcome back</h2>
+        <p class="login-subtitle">Enter your authorized username and password to continue.</p>
+
+        <form id="loginForm" class="login-form" autocomplete="on">
+          <div class="field">
+            <label for="username">Username</label>
+            <input id="username" name="username" type="text" autocomplete="username" required autofocus placeholder="Enter username">
+          </div>
+          <div class="field">
+            <label for="password">Password</label>
+            <input id="password" name="password" type="password" autocomplete="current-password" required placeholder="Enter password">
+          </div>
+          <div class="login-error" id="loginError" role="alert" hidden></div>
+          <button type="submit" class="button button-primary button-large login-submit" id="loginBtn">Sign in →</button>
+        </form>
+
+        <div class="login-footer-note">
+          Sessions expire after 8 hours (or 2 hours of inactivity). Contact your administrator if you need access.
+        </div>
+      </div>
+    </section>
+  </main>
+  <script src="/static/login.js" defer></script>
+</body>
+</html>
+

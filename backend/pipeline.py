@@ -1,0 +1,1070 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import HTTPException
+
+from backend import config, db
+from backend.ai_client import AIExtractionError, call_json_completion, client_scope, ordered_jobs
+from backend.grouping import group_photos_by_identity, norm_gstin, norm_invoice_no
+from backend.preprocess import compute_sha256, image_file_to_data_url, preprocess_and_store
+from backend.prompts import IDENTITY_SYSTEM_PROMPT, MEDICINE_EXTRACTION_SYSTEM_PROMPT, SINGLE_PAGE_SYSTEM_PROMPT
+from backend.schemas import IdentityBatchResponse, MedicineBatchResponse, SinglePageResponse
+from backend.validation import validate_group
+
+NON_ITEM_DOC_TYPES = {"signature_footer", "terms", "delivery_doc", "unrelated"}
+
+HEADER_FIELDS = (
+    "supplier_name",
+    "supplier_gstin",
+    "invoice_number",
+    "invoice_date",
+    "due_date",
+    "buyer_name",
+    "buyer_gstin",
+    "buyer_code",
+    "place_of_supply",
+    "order_number",
+    "irn",
+    "taxable_total",
+    "cgst_total",
+    "sgst_total",
+    "igst_total",
+    "round_off",
+    "invoice_total",
+)
+
+ITEM_FIELDS = (
+    "material_code",
+    "item_name",
+    "hsn_code",
+    "pack",
+    "manufacturer_name",
+    "batch_number",
+    "manufacturing_date",
+    "expiry_date",
+    "invoice_quantity",
+    "paid_quantity",
+    "bonus_quantity",
+    "purchase_rate",
+    "billing_rate",
+    "ptr",
+    "pts",
+    "mrp",
+    "discount_percent",
+    "discount_amount",
+    "taxable_value",
+    "cgst_rate",
+    "cgst_amount",
+    "sgst_rate",
+    "sgst_amount",
+    "igst_rate",
+    "igst_amount",
+    "net_amount",
+)
+
+
+def create_session_with_photos(
+    *,
+    files: list[tuple[str, str, bytes]],
+    created_by: str,
+    title: str | None = None,
+    idempotency_key: str | None = None,
+) -> tuple[str, bool]:
+    """
+    Create a ScanSession and persist Stage 1 preprocessed photos.
+    Returns (session_id, was_existing_idempotent).
+    """
+    idempotency_key = (idempotency_key or "").strip() or None
+    digests = [compute_sha256(raw) for _, _, raw in files]
+
+    def find_existing(conn: Any) -> str | None:
+        if not idempotency_key:
+            return None
+        existing = conn.execute("SELECT id, created_by FROM scan_sessions WHERE idempotency_key=?",
+                                (idempotency_key,)).fetchone()
+        if existing:
+            previous = [r[0] for r in conn.execute(
+                "SELECT sha256 FROM uploaded_photos WHERE session_id=? ORDER BY upload_order", (existing["id"],)
+            )]
+            if previous != digests or existing["created_by"] != created_by:
+                raise HTTPException(409, "Upload key already used for a different scan.")
+            return existing["id"]
+        return None
+
+    if idempotency_key:
+        with db.get_conn() as conn:
+            if existing_id := find_existing(conn):
+                return existing_id, True
+
+    session_id = db.new_id("ses")
+    now = db.utc_now()
+    prepared: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    prepared_rows: list[tuple[Any, ...]] = []
+    saved = False
+    try:
+        for order, (filename, _content_type, raw) in enumerate(files, start=1):
+            photo_id = db.new_id("pht")
+            ext = Path(filename or "page.jpg").suffix or ".jpg"
+            digest = digests[order - 1]
+            if digest in prepared:
+                dup_of, prep = prepared[digest]
+            else:
+                dup_of = None
+                prep = preprocess_and_store(raw, photo_id, original_ext=ext, digest=digest)
+                prepared[digest] = (photo_id, prep)
+            prepared_rows.append(
+                (
+                    photo_id,
+                    session_id,
+                    filename or f"page-{order}.jpg",
+                    prep["content_type"],
+                    len(raw),
+                    prep["sha256"],
+                    prep["width"],
+                    prep["height"],
+                    prep["original_path"],
+                    prep["enhanced_path"],
+                    order,
+                    dup_of,
+                    "unknown",
+                    None,
+                    None,
+                    db.json_dumps(prep["notes"]),
+                    now,
+                )
+            )
+
+        with db.get_conn(write=True) as conn:
+            if existing_id := find_existing(conn):
+                return existing_id, True
+            conn.execute(
+                """
+                INSERT INTO scan_sessions (id, created_by, status, title, idempotency_key, photo_count, created_at, updated_at)
+                VALUES (?, ?, 'uploaded', ?, ?, ?, ?, ?)
+                """,
+                (session_id, created_by, title or f"Scan session ({len(files)} pages)", idempotency_key, len(files), now, now),
+            )
+            conn.executemany(
+                """
+                INSERT INTO uploaded_photos
+                (id, session_id, original_filename, content_type, file_size, sha256, width, height,
+                 original_path, enhanced_path, upload_order, is_duplicate_of, doc_type,
+                 classification_confidence, identity_json, preprocess_notes_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                prepared_rows,
+            )
+        saved = True
+    finally:
+        if not saved:
+            for _, prep in prepared.values():
+                for key in ("original_path", "enhanced_path"):
+                    Path(prep[key]).unlink(missing_ok=True)
+    return session_id, False
+
+
+def _find_matching_supplier(conn: Any, gstin: str | None) -> dict[str, Any] | None:
+    norm = norm_gstin(gstin)
+    if not norm:
+        return None
+    row = conn.execute("SELECT * FROM suppliers WHERE gstin = ?", (norm,)).fetchone()
+    return db.serialize_supplier(row) if row else None
+
+
+def _default_template_id(conn: Any) -> str | None:
+    row = conn.execute("SELECT id FROM csv_templates WHERE is_default = 1 ORDER BY updated_at DESC LIMIT 1").fetchone()
+    if row:
+        return row["id"]
+    fallback = conn.execute("SELECT id FROM csv_templates ORDER BY created_at ASC LIMIT 1").fetchone()
+    return fallback["id"] if fallback else None
+
+
+def _create_batches_for_group(conn: Any, group_id: str, group_pages: list[dict[str, Any]],
+                              *, one_per_page: bool = False) -> None:
+    """Keep completed pages separate so rearranging them never re-extracts saved rows."""
+    conn.execute("DELETE FROM extraction_batches WHERE group_id = ?", (group_id,))
+    batches: list[list[dict[str, Any]]] = []
+    for page in group_pages:
+        if page["role"] != "invoice_page":
+            continue
+        if (one_per_page or not batches or len(batches[-1]) >= config.IMAGES_PER_REQUEST
+                or batches[-1][0].get("done") != page.get("done")):
+            batches.append([])
+        batches[-1].append(page)
+
+    for index, chunk in enumerate(batches):
+        batch_id = db.new_id("bat")
+        conn.execute("""
+            INSERT INTO extraction_batches
+            (id, group_id, batch_index, photo_ids_json, page_numbers_json, status)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (batch_id, group_id, index, db.json_dumps([p["id"] for p in chunk]),
+              db.json_dumps([p["page_order"] for p in chunk]), "succeeded" if chunk[0].get("done") else "pending"))
+        if chunk[0].get("done"):
+            conn.executemany("""UPDATE medicine_items SET batch_id=?, source_page=?
+                                WHERE group_id=? AND source_photo_id=?""",
+                             [(batch_id, p["page_order"], group_id, p["id"]) for p in chunk])
+
+
+def process_session(session_id: str) -> dict[str, Any]:
+    """Reuse the provider connection across both stages and load the final session once."""
+    with client_scope() as (client, cfg):
+        classify_and_group_session(session_id, ai_client=client, ai_cfg=cfg, load_detail=False,
+                                   read_items=bool(cfg.get("single_pass")))
+        return extract_session(session_id, ai_client=client, ai_cfg=cfg)
+
+
+def classify_and_group_session(session_id: str, *, ai_client: Any = None, ai_cfg: dict[str, Any] | None = None,
+                               load_detail: bool = True, read_items: bool = False) -> dict[str, Any]:
+    with db.get_conn(write=True) as conn:
+        session = conn.execute("SELECT status FROM scan_sessions WHERE id = ?", (session_id,)).fetchone()
+        if not session:
+            raise HTTPException(404, "Scan session not found.")
+        if session["status"] == "classifying":
+            raise HTTPException(409, "Classification is already running.")
+        if conn.execute("SELECT 1 FROM invoice_groups WHERE session_id = ?", (session_id,)).fetchone():
+            raise HTTPException(409, "This scan already has groups. Start a new scan to reclassify without losing edits.")
+        photos = [db.serialize_photo(row) for row in conn.execute(
+            "SELECT * FROM uploaded_photos WHERE session_id = ? ORDER BY upload_order", (session_id,)
+        )]
+        conn.execute("UPDATE scan_sessions SET status = 'classifying', updated_at = ? WHERE id = ?", (db.utc_now(), session_id))
+
+    try:
+        with client_scope(ai_client, ai_cfg) as (client, cfg):
+            _classify_photos(session_id, photos, client, cfg, read_items)
+    except Exception as exc:
+        with db.get_conn() as conn:
+            conn.execute("UPDATE scan_sessions SET status = 'failed', updated_at = ? WHERE id = ? AND status = 'classifying'",
+                         (db.utc_now(), session_id))
+        if isinstance(exc, AIExtractionError):
+            raise HTTPException(502, f"{exc} Retry classification from scan history.") from exc
+        if isinstance(exc, OSError):
+            raise HTTPException(422, "Unable to read stored scan images.") from exc
+        raise
+    return (db.get_session_detail(session_id) or {}) if load_detail else {}
+
+
+def _read_page(photo: dict[str, Any], client: Any, cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Read one photo once. Do not give the model any other invoice's header or rows."""
+    parsed, meta = call_json_completion(
+        client, cfg, system_prompt=SINGLE_PAGE_SYSTEM_PROMPT,
+        user_content=[
+            {"type": "text", "text": "Transcribe this single page as JSON. Set source_page to 1."},
+            {"type": "image_url", "image_url": {"url": image_file_to_data_url(photo["enhanced_path"])}},
+        ],
+        schema_cls=SinglePageResponse, stage_label=f"invoice photo {photo['upload_order']}",
+    )
+    identity = parsed.identity().model_dump()
+    if parsed.printed_row_count is not None:
+        identity["printed_row_count"] = parsed.printed_row_count
+    # Cache by session-specific photo ID so failed sibling requests can be resumed.
+    with db.get_conn(write=True) as conn:
+        updated = conn.execute("UPDATE uploaded_photos SET identity_json=? WHERE id=?",
+                               (db.json_dumps(identity), photo["id"]))
+        if not updated.rowcount:
+            raise HTTPException(409, "Scan removed during processing.")
+        conn.execute("INSERT INTO pending_page_reads(photo_id,result_json) VALUES (?,?)",
+                     (photo["id"], db.json_dumps(meta)))
+    return {photo["id"]: identity}
+
+
+def _apply_page_reads(conn: Any, gid: str, reads: dict[str, Any], photos: dict[str, Any]) -> None:
+    """Apply validated per-photo results only after grouping determines invoice page order."""
+    batches = conn.execute("SELECT * FROM extraction_batches WHERE group_id=? ORDER BY batch_index", (gid,)).fetchall()
+    for batch in batches:
+        pid, = db.json_loads(batch["photo_ids_json"])
+        if pid not in reads:
+            continue
+        page_number, = db.json_loads(batch["page_numbers_json"])
+        meta = reads[pid]
+        parsed = SinglePageResponse.model_validate(meta["raw_json"])
+        for row in parsed.items:
+            row.source_page = page_number
+        photo = {"id": pid, "identity_json": db.json_dumps(photos[pid]["identity"])}
+        job = {"id": batch["id"], "group_id": gid, "pages": [(page_number, photo)]}
+        conn.execute("UPDATE extraction_batches SET attempt_count=?, started_at=? WHERE id=?",
+                     (meta["attempt_count"], db.utc_now(), batch["id"]))
+        _save_batch(conn, job, parsed, meta)
+    _validate_in_conn(conn, gid)
+
+
+def _classify_photos(session_id: str, photo_rows: list[dict[str, Any]], ai_client: Any,
+                     ai_cfg: dict[str, Any], read_items: bool) -> None:
+    # Classify/identify only unique photos (duplicates inherit identity from their original to save tokens & prevent drift).
+    unique_photos = [p for p in photo_rows if not p.get("is_duplicate_of") and not p.get("identity")]
+    dup_map: dict[str, str] = {p["id"]: p["is_duplicate_of"] for p in photo_rows if p.get("is_duplicate_of")}
+    identity_by_photo = {p["id"]: p["identity"] for p in photo_rows if p.get("identity")}
+
+    batch_size = config.IMAGES_PER_REQUEST
+
+    def classify_chunk(offset: int) -> dict[str, dict[str, Any]]:
+        chunk = unique_photos[offset : offset + batch_size]
+        labels = ", ".join(f"Image {idx} = photo_order {p['upload_order']}" for idx, p in enumerate(chunk, start=1))
+        user_content: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"Classify and extract invoice identity for these {len(chunk)} image(s) INDEPENDENTLY. "
+                    f"Labels: {labels}. Return one entry per image with matching photo_index (1..{len(chunk)})."
+                ),
+            }
+        ]
+        for p in chunk:
+            user_content.append(
+                {
+                    "type": "image_url",
+                    # Use a smaller 1280px copy for Stage 2/3 classification/identity to stay well under Groq's ITPM limit.
+                    "image_url": {"url": image_file_to_data_url(p["enhanced_path"], max_dim=1280, quality=82)},
+                }
+            )
+        parsed, _meta = call_json_completion(
+            ai_client,
+            ai_cfg,
+            system_prompt=IDENTITY_SYSTEM_PROMPT,
+            user_content=user_content,
+            schema_cls=IdentityBatchResponse,
+            stage_label=f"identity batch {offset // batch_size + 1}",
+            max_tokens_override=min(350 * len(chunk), int(ai_cfg.get("max_completion_tokens", 8192))),
+        )
+        identities = {chunk[item.photo_index - 1]["id"]: item.model_dump() for item in parsed.pages}
+        if parsed.warnings:
+            identities[chunk[0]["id"]]["warnings"].extend(parsed.warnings)
+        # Resume interrupted classification without paying again for successful photos.
+        with db.get_conn() as conn:
+            conn.executemany("UPDATE uploaded_photos SET identity_json=? WHERE id=?",
+                             [(db.json_dumps(ident), pid) for pid, ident in identities.items()])
+        return identities
+
+    if read_items:
+        results = ordered_jobs(lambda photo: _read_page(photo, ai_client, ai_cfg), unique_photos)
+    else:
+        results = ordered_jobs(classify_chunk, range(0, len(unique_photos), batch_size))
+    for identities in results:
+        identity_by_photo.update(identities)
+
+    # Copy identity onto duplicate uploads so they appear inside the same group and get flagged.
+    for dup_id, orig_id in dup_map.items():
+        if orig_id in identity_by_photo:
+            identity_by_photo[dup_id] = dict(identity_by_photo[orig_id])
+
+    # Persist identities on photos before grouping.
+    with db.get_conn(write=True) as conn:
+        if not conn.execute("SELECT 1 FROM scan_sessions WHERE id = ? AND status = 'classifying'", (session_id,)).fetchone():
+            raise HTTPException(409, "Scan removed during classification.")
+        for p in photo_rows:
+            ident = identity_by_photo.get(p["id"], {})
+            p["identity"] = ident
+            p["doc_type"] = ident.get("doc_type", "unknown")
+            p["classification_confidence"] = ident.get("classification_confidence")
+            conn.execute(
+                """
+                UPDATE uploaded_photos
+                SET doc_type = ?, classification_confidence = ?, identity_json = ?
+                WHERE id = ?
+                """,
+                (p["doc_type"], p["classification_confidence"], db.json_dumps(ident), p["id"]),
+            )
+
+        reads = {row["photo_id"]: db.json_loads(row["result_json"]) for row in conn.execute(
+            """SELECT r.* FROM pending_page_reads r JOIN uploaded_photos p ON r.photo_id=p.id
+               WHERE p.session_id=?""", (session_id,)
+        )}
+        by_id = {photo["id"]: photo for photo in photo_rows}
+        read_groups = []
+        grouped = group_photos_by_identity(photo_rows)
+        default_tpl = _default_template_id(conn)
+        now = db.utc_now()
+
+        for g in grouped:
+            gid = db.new_id("grp")
+            supplier = _find_matching_supplier(conn, g.get("supplier_gstin"))
+            supplier_id = supplier["id"] if supplier else None
+            template_id = (supplier.get("default_template_id") if supplier else None) or default_tpl
+
+            conn.execute(
+                """
+                INSERT INTO invoice_groups
+                (id, session_id, label, status, grouping_confidence, grouping_reason, supplier_id, template_id,
+                 is_non_invoice, expected_total_pages, missing_pages_json, created_at, updated_at)
+                VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, '[]', ?, ?)
+                """,
+                (
+                    gid,
+                    session_id,
+                    g["label"],
+                    g["grouping_confidence"],
+                    g["grouping_reason"],
+                    supplier_id,
+                    template_id,
+                    1 if g["is_non_invoice"] else 0,
+                    g.get("expected_total_pages"),
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO invoice_headers
+                (group_id, supplier_name, supplier_gstin, invoice_number, invoice_date,
+                 buyer_name, buyer_gstin, order_number, irn, confidence_json, source_pages_json, updated_at, invoice_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', '[]', ?, ?)
+                """,
+                (
+                    gid,
+                    g.get("supplier_name"),
+                    g.get("supplier_gstin"),
+                    g.get("invoice_number"),
+                    g.get("invoice_date"),
+                    g.get("buyer_name"),
+                    g.get("buyer_gstin"),
+                    g.get("order_number"),
+                    g.get("irn"),
+                    now,
+                    db.invoice_key(g.get("supplier_gstin"), g.get("invoice_number")),
+                ),
+            )
+
+            group_pages_meta: list[dict[str, Any]] = []
+            for order_idx, p in enumerate(g["photos"], start=1):
+                ident = p.get("identity") or {}
+                role = "non_invoice" if g["is_non_invoice"] else "invoice_page"
+                conn.execute(
+                    """
+                    INSERT INTO invoice_pages
+                    (id, group_id, photo_id, page_order, printed_page_number, printed_total_pages, role)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        db.new_id("ipg"),
+                        gid,
+                        p["id"],
+                        order_idx,
+                        ident.get("page_number"),
+                        ident.get("total_pages"),
+                        role,
+                    ),
+                )
+                group_pages_meta.append({"id": p["id"], "page_order": order_idx, "role": role})
+
+            if not g["is_non_invoice"]:
+                cached = any(page["id"] in reads for page in group_pages_meta)
+                _create_batches_for_group(conn, gid, group_pages_meta, one_per_page=cached)
+                if cached:
+                    read_groups.append(gid)
+
+        conn.execute("UPDATE scan_sessions SET status = 'grouped', updated_at = ? WHERE id = ?", (now, session_id))
+        for gid in read_groups:
+            _apply_page_reads(conn, gid, reads, by_id)
+        if reads:
+            conn.executemany("DELETE FROM pending_page_reads WHERE photo_id=?", [(pid,) for pid in reads])
+
+
+def _claim_batches(session_id: str | None, group_id: str | None, batch_id: str | None) -> list[dict[str, Any]]:
+    """Reserve work in a short transaction. Concurrent requests cannot claim it twice."""
+    with db.get_conn(write=True) as conn:
+        if batch_id:
+            row = conn.execute("SELECT group_id, status FROM extraction_batches WHERE id = ?", (batch_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "Batch not found.")
+            if row["status"] not in ("pending", "failed"):
+                raise HTTPException(409, "Only pending or failed batches can be retried.")
+            group_id = row["group_id"]
+        if group_id:
+            row = conn.execute("SELECT session_id, status FROM invoice_groups WHERE id = ?", (group_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "Invoice group not found.")
+            if row["status"] == "cancelled":
+                raise HTTPException(409, "Invoice group was cancelled.")
+            session_id = row["session_id"]
+        session = conn.execute("SELECT status FROM scan_sessions WHERE id = ?", (session_id,)).fetchone()
+        if not session:
+            raise HTTPException(404, "Scan session not found.")
+        if session["status"] in ("classifying", "uploaded", "failed"):
+            raise HTTPException(409, "Finish invoice classification first.")
+        rows = conn.execute("""
+            SELECT b.id, b.group_id, b.status, b.photo_ids_json, b.page_numbers_json,
+                   h.supplier_name, h.supplier_gstin, h.invoice_number
+            FROM invoice_groups g JOIN extraction_batches b ON b.group_id = g.id
+            JOIN invoice_headers h ON h.group_id = g.id
+            WHERE g.session_id = ? AND g.is_non_invoice = 0 AND g.status != 'cancelled'
+              AND (? IS NULL OR g.id = ?) AND b.status IN ('pending','failed','running')
+            ORDER BY g.rowid, b.batch_index
+        """, (session_id, group_id, group_id)).fetchall()
+        if any(row["status"] == "running" for row in rows):
+            raise HTTPException(409, "Extraction is already running.")
+        if not rows:
+            _refresh_session_status_in_conn(conn, session_id)
+            return []
+        photos = {r["id"]: r for r in conn.execute(
+            "SELECT id, enhanced_path, doc_type, identity_json, is_duplicate_of FROM uploaded_photos WHERE session_id = ?",
+            (session_id,),
+        )}
+        jobs = []
+        now = db.utc_now()
+        for row in rows:
+            if batch_id and batch_id != row["id"]:
+                continue
+            pages = []
+            for number, pid in zip(db.json_loads(row["page_numbers_json"]), db.json_loads(row["photo_ids_json"]), strict=True):
+                photo = photos.get(pid)
+                if not photo:
+                    raise HTTPException(409, "A batch references a missing photo.")
+                if photo["is_duplicate_of"]:
+                    continue
+                if photo["doc_type"] in NON_ITEM_DOC_TYPES and not db.json_loads(photo["identity_json"], {}).get("has_medicine_rows"):
+                    continue
+                pages.append((number, photo))
+            context = (f"Known invoice context: Supplier='{row['supplier_name'] or 'unknown'}', "
+                       f"GSTIN='{row['supplier_gstin'] or 'unknown'}', Invoice='{row['invoice_number'] or 'unknown'}'. ")
+            jobs.append(dict(id=row["id"], group_id=row["group_id"], pages=pages, context=context))
+            conn.execute("""UPDATE extraction_batches SET status='running', attempt_count=attempt_count+1,
+                            started_at=?, finished_at=NULL, error_message=NULL WHERE id=?""", (now, row["id"]))
+        for gid in {job["group_id"] for job in jobs}:
+            conn.execute("UPDATE invoice_groups SET status='processing', updated_at=? WHERE id=?", (now, gid))
+        conn.execute("UPDATE scan_sessions SET status='processing', updated_at=? WHERE id=?", (now, session_id))
+        return jobs
+
+
+def _commit_batches(jobs: list[dict[str, Any]], results: list[Any]) -> list[dict[str, Any]]:
+    outcomes = []
+    with db.get_conn(write=True) as conn:
+        changed = set()
+        for job, result in zip(jobs, results, strict=True):
+            bid = job["id"]
+            if not conn.execute("SELECT 1 FROM extraction_batches WHERE id=? AND status='running'", (bid,)).fetchone():
+                outcomes.append({"status": "cancelled"})
+                continue
+            changed.add(job["group_id"])
+            conn.execute("SAVEPOINT batch")
+            try:
+                if isinstance(result, AIExtractionError):
+                    raise result
+                if result is None:
+                    conn.execute("UPDATE extraction_batches SET status='succeeded', finished_at=? WHERE id=?", (db.utc_now(), bid))
+                else:
+                    _save_batch(conn, job, *result)
+                outcomes.append({"status": "succeeded", "items": len(result[0].items) if result else 0})
+            except AIExtractionError as exc:
+                conn.execute("ROLLBACK TO batch")
+                conn.execute("""UPDATE extraction_batches SET status='failed', error_message=?, raw_response_json=?,
+                                finished_at=? WHERE id=?""", (str(exc), exc.raw_text, db.utc_now(), bid))
+                outcomes.append({"status": "failed", "error": str(exc)})
+            finally:
+                conn.execute("RELEASE batch")
+        for gid in changed:
+            _validate_in_conn(conn, gid)
+    return outcomes
+
+
+def _run_extraction(*, session_id: str | None = None, group_id: str | None = None, batch_id: str | None = None,
+                    ai_client: Any = None, ai_cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    jobs = _claim_batches(session_id, group_id, batch_id)
+    if not jobs:
+        return []
+
+    def run(job: dict[str, Any]):
+        if not job["pages"]:
+            return None
+        with db.get_conn() as conn:
+            if not conn.execute("SELECT 1 FROM extraction_batches WHERE id=? AND status='running'", (job["id"],)).fetchone():
+                return None
+        try:
+            return _extract_batch(job, client, cfg)
+        except AIExtractionError as exc:
+            return exc
+        except OSError:
+            return AIExtractionError("Could not read the stored invoice image.")
+
+    try:
+        if any(job["pages"] for job in jobs):
+            with client_scope(ai_client, ai_cfg) as (client, cfg):
+                results = ordered_jobs(run, jobs)
+        else:
+            results = [None] * len(jobs)
+        return _commit_batches(jobs, results)
+    except Exception:
+        _commit_batches(jobs, [AIExtractionError("Extraction interrupted. Check settings and retry.")] * len(jobs))
+        raise
+
+
+def run_batch_extraction(batch_id: str, *, ai_client: Any = None, ai_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    return _run_extraction(batch_id=batch_id, ai_client=ai_client, ai_cfg=ai_cfg)[0]
+
+
+_ESCALATION_ISSUE_CODES = {
+    "TAXABLE_TOTAL_MISMATCH",
+    "CGST_TOTAL_MISMATCH",
+    "SGST_TOTAL_MISMATCH",
+    "IGST_TOTAL_MISMATCH",
+    "INVOICE_TOTAL_MISMATCH",
+    "ITEM_TAX_SUM_MISMATCH",
+    "TAX_RATE_MISMATCH",
+    "BATCH_LOOKS_LIKE_DATE",
+}
+
+
+def _count_escalation_flags(group_id: str) -> int:
+    with db.get_conn() as conn:
+        placeholders = ",".join("?" for _ in _ESCALATION_ISSUE_CODES)
+        row = conn.execute(
+            f"SELECT COUNT(*) AS c FROM validation_issues WHERE group_id = ? AND code IN ({placeholders})",
+            [group_id, *_ESCALATION_ISSUE_CODES],
+        ).fetchone()
+        return int(row["c"]) if row else 0
+
+
+def _count_dense_batches(group_id: str, threshold: int) -> bool:
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT MAX(cnt) AS m FROM (SELECT COUNT(*) AS cnt FROM medicine_items WHERE group_id = ? GROUP BY batch_id)",
+            (group_id,),
+        ).fetchone()
+        return bool(row and row["m"] is not None and int(row["m"]) >= threshold)
+
+
+def _maybe_escalate_groups(session_id: str | None, group_id: str | None, ai_client: Any, ai_cfg: dict[str, Any] | None) -> None:
+    """Auto-retry dense or math-mismatched invoice groups once using GEMINI_ESCALATION_MODEL, keeping the better result."""
+    cfg = ai_cfg or config.get_ai_settings()
+    esc_model = str(cfg.get("escalation_model") or "").strip()
+    if cfg.get("provider") != "gemini" or not esc_model or esc_model == cfg.get("model"):
+        return
+    threshold = int(cfg.get("dense_row_threshold") or 10)
+    with db.get_conn() as conn:
+        if group_id:
+            gids = [group_id]
+        elif session_id:
+            gids = [r["id"] for r in conn.execute("SELECT id FROM invoice_groups WHERE session_id = ? AND is_non_invoice = 0", (session_id,)).fetchall()]
+        else:
+            return
+    for gid in gids:
+        before_flags = _count_escalation_flags(gid)
+        is_dense = _count_dense_batches(gid, threshold)
+        if before_flags == 0 and not is_dense:
+            continue
+        esc_cfg = {**cfg, "model": esc_model}
+        with db.get_conn() as conn:
+            batch_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM extraction_batches WHERE group_id = ? AND status = 'succeeded' AND model != ?",
+                    (gid, esc_model),
+                ).fetchall()
+            ]
+        for bid in batch_ids:
+            try:
+                _run_extraction(batch_id=bid, ai_client=ai_client, ai_cfg=esc_cfg)
+            except Exception as exc:
+                logger.warning("Auto-escalation failed for batch %s: %s", bid, exc)
+
+
+def extract_group(group_id: str) -> dict[str, Any]:
+    _run_extraction(group_id=group_id)
+    _maybe_escalate_groups(None, group_id, None, None)
+    return db.get_group_detail(group_id) or {}
+
+
+def extract_session(session_id: str, *, ai_client: Any = None, ai_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    _run_extraction(session_id=session_id, ai_client=ai_client, ai_cfg=ai_cfg)
+    _maybe_escalate_groups(session_id, None, ai_client, ai_cfg)
+    return db.get_session_detail(session_id) or {}
+
+
+def recover_interrupted_work() -> None:
+    """Called once at startup in the single-worker deployment."""
+    with db.get_conn(write=True) as conn:
+        conn.execute("""UPDATE scan_sessions SET status='failed', updated_at=?
+                        WHERE status='classifying' OR (status='processing' AND NOT EXISTS
+                        (SELECT 1 FROM invoice_groups g WHERE g.session_id=scan_sessions.id))""", (db.utc_now(),))
+        interrupted = conn.execute("SELECT DISTINCT group_id FROM extraction_batches WHERE status='running'").fetchall()
+        conn.execute("""UPDATE extraction_batches SET status='failed', finished_at=?, error_message='Interrupted by restart. Retry this batch.'
+                        WHERE status='running'""", (db.utc_now(),))
+        for row in interrupted:
+            _validate_in_conn(conn, row["group_id"])
+
+
+def _extract_batch(job: dict[str, Any], client: Any, cfg: dict[str, Any]) -> tuple[MedicineBatchResponse, dict[str, Any]]:
+    active_pairs = job["pages"]
+    supplier_ctx = job["context"]
+    group_id, batch_id = job["group_id"], job["id"]
+    page_desc = ", ".join(f"Image {idx} = invoice page {pnum}" for idx, (pnum, _) in enumerate(active_pairs, start=1))
+    user_content: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": (
+                f"{supplier_ctx}Extract invoice header (only if visible) and ALL medicine rows visible in these "
+                f"{len(active_pairs)} page image(s). {page_desc}. "
+                "Set source_page to the exact invoice page number listed above where each row begins. "
+                "Do not duplicate rows or invent missing data."
+            ),
+        }
+    ]
+    for _, p in active_pairs:
+        user_content.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": image_file_to_data_url(p["enhanced_path"])},
+            }
+        )
+
+    return call_json_completion(
+        client, cfg, system_prompt=MEDICINE_EXTRACTION_SYSTEM_PROMPT, user_content=user_content,
+        schema_cls=MedicineBatchResponse, stage_label=f"group {group_id} batch {batch_id}",
+    )
+
+
+def _save_batch(conn: Any, job: dict[str, Any], parsed: MedicineBatchResponse, meta: dict[str, Any]) -> None:
+    active_pairs = job["pages"]
+    group_id, batch_id = job["group_id"], job["id"]
+    page_to_photo_id = {pnum: p["id"] for pnum, p in active_pairs}
+    default_page = active_pairs[0][0]
+    now = db.utc_now()
+
+    # Persist batch warnings with their first photo, including zero-row responses.
+    if parsed.warnings:
+        photo = active_pairs[0][1]
+        identity = db.json_loads(photo["identity_json"], {})
+        identity.setdefault("warnings", []).extend(parsed.warnings)
+        conn.execute("UPDATE uploaded_photos SET identity_json=? WHERE id=?", (db.json_dumps(identity), photo["id"]))
+
+    # Atomically replace previous items from THIS batch (never append duplicates on retry!).
+    conn.execute("DELETE FROM medicine_items WHERE batch_id = ? AND manually_edited = 0", (batch_id,))
+
+    # Merge non-empty header fields without overwriting existing conflicting values.
+    hrow = conn.execute("SELECT * FROM invoice_headers WHERE group_id = ?", (group_id,)).fetchone()
+    current_header = dict(hrow) if hrow else {}
+    extracted_header = parsed.header.model_dump()
+    updates: dict[str, Any] = {}
+    for field in HEADER_FIELDS:
+        new_val = extracted_header.get(field)
+        if new_val and not (current_header.get(field) or "").strip():
+            updates[field] = new_val
+    if updates:
+        set_clause = ", ".join(f"{k} = ?" for k in updates) + ", updated_at = ?"
+        conn.execute(
+            f"UPDATE invoice_headers SET {set_clause} WHERE group_id = ?",
+            [*updates.values(), now, group_id],
+        )
+
+    for field, normalize in (("supplier_gstin", norm_gstin), ("invoice_number", norm_invoice_no)):
+        known, found = normalize(current_header.get(field)), normalize(extracted_header.get(field))
+        if known and found and known != found:
+            raise AIExtractionError(f"Extracted {field} conflicts with this invoice. Check page assignment.")
+
+    if "supplier_gstin" in updates:
+        supplier = _find_matching_supplier(conn, updates["supplier_gstin"])
+        if supplier:
+            conn.execute("UPDATE invoice_groups SET supplier_id=?, template_id=COALESCE(?, template_id) WHERE id=?",
+                         (supplier["id"], supplier.get("default_template_id"), group_id))
+
+    for idx, item in enumerate(parsed.items, start=1):
+        if item.source_page not in page_to_photo_id and len(active_pairs) > 1:
+            raise AIExtractionError("Missing or invalid row source page. Retry extraction.")
+        src_page = item.source_page if item.source_page in page_to_photo_id else default_page
+        src_photo_id = page_to_photo_id.get(src_page, active_pairs[0][1]["id"])
+        item_data = item.model_dump()
+        item_id = db.new_id("itm")
+        cols = [
+            "id", "group_id", "batch_id", "source_photo_id", "source_page", "row_number", "item_order",
+            *ITEM_FIELDS,
+            "confidence_json", "row_warnings_json", "row_status", "is_duplicate_flag", "manually_edited", "updated_at",
+        ]
+        vals = [
+            item_id, group_id, batch_id, src_photo_id, src_page, item.row_number or idx, idx,
+            *(item_data.get(f) for f in ITEM_FIELDS),
+            db.json_dumps(item.confidence), db.json_dumps(item.warnings), "review", 0, 0, now,
+        ]
+        placeholders = ", ".join("?" for _ in cols)
+        conn.execute(f"INSERT INTO medicine_items ({', '.join(cols)}) VALUES ({placeholders})", vals)
+
+    conn.execute(
+        """
+        UPDATE extraction_batches
+        SET status = 'succeeded', provider = ?, model = ?,
+            prompt_tokens = ?, completion_tokens = ?, error_message = NULL,
+            raw_response_json = ?, finished_at = ?
+        WHERE id = ?
+        """,
+        (
+            meta["provider"],
+            meta["model"],
+            meta["prompt_tokens"],
+            meta["completion_tokens"],
+            db.json_dumps(meta["raw_json"]),
+            now,
+            batch_id,
+        ),
+    )
+
+
+def recompute_group_validation(group_id: str) -> dict[str, Any] | None:
+    with db.get_conn(write=True) as conn:
+        _validate_in_conn(conn, group_id)
+    return db.get_group_detail(group_id)
+
+
+def _validate_in_conn(conn: Any, group_id: str) -> None:
+    grow = conn.execute("SELECT * FROM invoice_groups WHERE id = ?", (group_id,)).fetchone()
+    if not grow or grow["status"] == "cancelled":
+        return
+    group = dict(grow)
+    group["is_non_invoice"] = bool(group.get("is_non_invoice"))
+    hrow = conn.execute("SELECT * FROM invoice_headers WHERE group_id = ?", (group_id,)).fetchone()
+    header = db.serialize_header(hrow)
+    pages = [
+        dict(r, identity=db.json_loads(r["identity_json"], {}))
+        for r in conn.execute(
+            """
+            SELECT ip.page_order, ip.printed_page_number, ip.printed_total_pages, ip.role, p.*
+            FROM invoice_pages ip
+            JOIN uploaded_photos p ON p.id = ip.photo_id
+            WHERE ip.group_id = ?
+            ORDER BY ip.page_order ASC
+            """,
+            (group_id,),
+        ).fetchall()
+    ]
+    batches = [
+        dict(r, page_numbers=db.json_loads(r["page_numbers_json"], []))
+        for r in conn.execute(
+            "SELECT batch_index, status, page_numbers_json, error_message FROM extraction_batches WHERE group_id = ? ORDER BY batch_index ASC",
+            (group_id,),
+        ).fetchall()
+    ]
+    items = [
+        db.serialize_item(r)
+        for r in conn.execute(
+            "SELECT * FROM medicine_items WHERE group_id = ? ORDER BY COALESCE(source_page, 9999) ASC, item_order ASC, row_number ASC",
+            (group_id,),
+        ).fetchall()
+    ]
+
+    # Check for duplicate invoice in historical groups (same supplier GSTIN + invoice number).
+    existing_match = None
+    key = db.invoice_key(header.get("supplier_gstin"), header.get("invoice_number"))
+    if hrow and key != hrow["invoice_key"]:
+        conn.execute("UPDATE invoice_headers SET invoice_key=? WHERE group_id=?", (key, group_id))
+    if key:
+        match = conn.execute("""
+            SELECT h.group_id FROM invoice_headers h JOIN invoice_groups g ON g.id=h.group_id
+            WHERE h.invoice_key=? AND h.group_id!=? AND g.status!='cancelled' LIMIT 1
+        """, (key, group_id)).fetchone()
+        if match:
+            existing_match = match["group_id"]
+
+    template_id = group.get("template_id") or _default_template_id(conn)
+    template = conn.execute("SELECT mapping_json FROM csv_templates WHERE id=?", (template_id,)).fetchone()
+    status, issues, missing_pages = validate_group(
+        group=group,
+        header=header,
+        pages=pages,
+        batches=batches,
+        items=items,
+        existing_invoice_match=existing_match,
+        export_mapping=db.json_loads(template["mapping_json"], {}) if template else {},
+    )
+
+    # Reuse stable issue IDs so operators can acknowledge issues after revalidation.
+    prev_ack = {
+        (r["code"], r["item_id"], r["message"]): (r["id"], r["acknowledged"], r["acknowledged_by"], r["acknowledged_at"])
+        for r in conn.execute(
+            "SELECT id, code, item_id, message, acknowledged, acknowledged_by, acknowledged_at FROM validation_issues WHERE group_id = ?",
+            (group_id,),
+        ).fetchall()
+    }
+
+    conn.execute("DELETE FROM validation_issues WHERE group_id = ?", (group_id,))
+    now = db.utc_now()
+    for iss in issues:
+        ack_key = (iss["code"], iss.get("item_id"), iss["message"])
+        previous_id, ack, ack_by, ack_at = prev_ack.pop(ack_key, (None, 0, None, None))
+        conn.execute(
+            """
+            INSERT INTO validation_issues
+            (id, group_id, item_id, code, severity, category, field, message, acknowledged, acknowledged_by, acknowledged_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                previous_id or db.new_id("iss"),
+                group_id,
+                iss.get("item_id"),
+                iss["code"],
+                iss["severity"],
+                iss["category"],
+                iss.get("field"),
+                iss["message"],
+                ack,
+                ack_by,
+                ack_at,
+                now,
+            ),
+        )
+
+    if not group["is_non_invoice"]:
+        conn.executemany(
+            "UPDATE medicine_items SET row_status=?, is_duplicate_flag=?, duplicate_of_item_id=? WHERE id=?",
+            [(it["row_status"], int(it["is_duplicate_flag"]), it.get("duplicate_of_item_id"), it["id"]) for it in items],
+        )
+
+    dup_warning = f"Duplicate invoice matches group {existing_match}" if existing_match else None
+    conn.execute(
+        """
+        UPDATE invoice_groups
+        SET status = ?, missing_pages_json = ?, duplicate_invoice_warning = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (status, db.json_dumps(missing_pages), dup_warning, now, group_id),
+    )
+    _refresh_session_status_in_conn(conn, group["session_id"])
+
+
+def _refresh_session_status_in_conn(conn: Any, session_id: str) -> None:
+    batch_statuses = [
+        r["status"]
+        for r in conn.execute(
+            """
+            SELECT b.status FROM extraction_batches b
+            JOIN invoice_groups g ON g.id = b.group_id
+            WHERE g.session_id = ? AND g.is_non_invoice = 0
+            """,
+            (session_id,),
+        ).fetchall()
+    ]
+    if any(s == "running" for s in batch_statuses):
+        status = "processing"
+    elif "cancelled" in batch_statuses and not any(s in ("pending", "failed") for s in batch_statuses):
+        status = "cancelled"
+    elif any(s == "failed" for s in batch_statuses):
+        status = "partial"
+    elif "pending" in batch_statuses:
+        status = "grouped"
+    else:
+        status = "completed"
+    conn.execute("UPDATE scan_sessions SET status = ?, updated_at = ? WHERE id = ?", (status, db.utc_now(), session_id))
+
+
+# --- Operator Manual Group Operations ---
+
+def require_editable(conn: Any, group_id: str):
+    group = conn.execute("SELECT * FROM invoice_groups WHERE id=?", (group_id,)).fetchone()
+    if not group:
+        raise HTTPException(404, "Invoice group not found.")
+    if group["status"] in ("processing", "cancelled") or conn.execute(
+        "SELECT 1 FROM extraction_batches WHERE group_id=? AND status='running'", (group_id,)
+    ).fetchone():
+        raise HTTPException(409, "Cannot edit a processing or cancelled group.")
+    return group
+
+
+def _completed_photos(conn: Any, group_id: str) -> set[str]:
+    return {pid for row in conn.execute(
+        "SELECT photo_ids_json FROM extraction_batches WHERE group_id=? AND status='succeeded'", (group_id,)
+    ) for pid in db.json_loads(row["photo_ids_json"], [])}
+
+
+def _reindex_and_rebuild_batches(conn: Any, group_id: str, completed: set[str] | None = None) -> None:
+    group = require_editable(conn, group_id)
+    if completed is None:
+        completed = _completed_photos(conn, group_id)
+    rows = conn.execute(
+        "SELECT id, photo_id, role FROM invoice_pages WHERE group_id = ? ORDER BY page_order ASC",
+        (group_id,),
+    ).fetchall()
+    pages_meta = []
+    for idx, r in enumerate(rows, start=1):
+        conn.execute("UPDATE invoice_pages SET page_order = ? WHERE id = ?", (idx, r["id"]))
+        pages_meta.append({"id": r["photo_id"], "page_order": idx, "role": r["role"], "done": r["photo_id"] in completed})
+    _create_batches_for_group(conn, group_id, [] if group["is_non_invoice"] else pages_meta)
+    _validate_in_conn(conn, group_id)
+
+
+def _move_pages(conn: Any, photo_ids: list[str], target_group_id: str, source_group_id: str | None = None,
+                *, merge: bool = False) -> None:
+    target = require_editable(conn, target_group_id)
+    completed = _completed_photos(conn, target_group_id)
+    sources = set()
+    if len(set(photo_ids)) != len(photo_ids):
+        raise HTTPException(400, "Each photo must be selected once.")
+    position = conn.execute("SELECT COALESCE(MAX(page_order),0) FROM invoice_pages WHERE group_id=?",
+                            (target_group_id,)).fetchone()[0]
+    for pid in photo_ids:
+        row = conn.execute("SELECT group_id, role FROM invoice_pages WHERE photo_id=?", (pid,)).fetchone()
+        if not row or (source_group_id and row["group_id"] != source_group_id):
+            raise HTTPException(400, "Photo does not belong to the source group.")
+        source = row["group_id"]
+        if source == target_group_id:
+            continue
+        if source not in sources:
+            src = require_editable(conn, source)
+            if src["session_id"] != target["session_id"]:
+                raise HTTPException(409, "Groups belong to different scan sessions.")
+            completed.update(_completed_photos(conn, source))
+            sources.add(source)
+        position += 1
+        role = "non_invoice" if target["is_non_invoice"] else row["role"]
+        if role != "invoice_page" and conn.execute("SELECT 1 FROM medicine_items WHERE source_photo_id=?", (pid,)).fetchone():
+            raise HTTPException(409, "This page has medicine rows. Review them before excluding the page.")
+        conn.execute("UPDATE invoice_pages SET group_id=?, page_order=?, role=? WHERE photo_id=?",
+                     (target_group_id, position, role, pid))
+        conn.execute("""UPDATE medicine_items SET group_id=?, source_page=?, batch_id=NULL
+                        WHERE source_photo_id=? AND group_id=?""", (target_group_id, position, pid, source))
+    if merge:
+        conn.execute("UPDATE medicine_items SET group_id=?, batch_id=NULL WHERE group_id=?", (target_group_id, source_group_id))
+        conn.execute("DELETE FROM invoice_groups WHERE id=?", (source_group_id,))
+    else:
+        for source in sources:
+            _reindex_and_rebuild_batches(conn, source, completed)
+    _reindex_and_rebuild_batches(conn, target_group_id, completed)
+
+
+def move_page_to_group(photo_id: str, target_group_id: str, source_group_id: str | None = None) -> dict[str, Any]:
+    with db.get_conn(write=True) as conn:
+        _move_pages(conn, [photo_id], target_group_id, source_group_id)
+    return db.get_group_detail(target_group_id) or {}
+
+
+def split_group(source_group_id: str, photo_ids: list[str], label: str | None = None) -> dict[str, Any]:
+    with db.get_conn(write=True) as conn:
+        src = require_editable(conn, source_group_id)
+        if not photo_ids:
+            raise HTTPException(400, "Select at least one photo.")
+        new_gid = db.new_id("grp")
+        now = db.utc_now()
+        conn.execute("""
+            INSERT INTO invoice_groups
+            (id, session_id, label, status, grouping_confidence, grouping_reason, template_id, is_non_invoice, missing_pages_json, created_at, updated_at)
+            VALUES (?, ?, ?, 'pending', 1.0, 'Manually split by operator.', ?, 0, '[]', ?, ?)
+        """, (new_gid, src["session_id"], label or f"Split invoice from {src['label']}", src["template_id"], now, now))
+        conn.execute("INSERT INTO invoice_headers (group_id, confidence_json, source_pages_json, updated_at) VALUES (?, '{}', '[]', ?)",
+                     (new_gid, now))
+        _move_pages(conn, photo_ids, new_gid, source_group_id)
+    return db.get_group_detail(new_gid) or {}
+
+
+def merge_groups(source_group_id: str, target_group_id: str) -> dict[str, Any]:
+    if source_group_id == target_group_id:
+        raise ValueError("Cannot merge a group into itself.")
+    with db.get_conn(write=True) as conn:
+        src = require_editable(conn, source_group_id)
+        tgt = require_editable(conn, target_group_id)
+        if src["session_id"] != tgt["session_id"]:
+            raise HTTPException(409, "Groups belong to different scan sessions.")
+        if conn.execute("SELECT 1 FROM approval_records WHERE group_id=?", (source_group_id,)).fetchone():
+            raise HTTPException(409, "Merging would delete an approval record.")
+        photos = [r[0] for r in conn.execute("SELECT photo_id FROM invoice_pages WHERE group_id=? ORDER BY page_order", (source_group_id,))]
+        _move_pages(conn, photos, target_group_id, source_group_id, merge=True)
+    return db.get_group_detail(target_group_id) or {}
+
+
+def reorder_pages(group_id: str, photo_ids: list[str]) -> dict[str, Any]:
+    with db.get_conn(write=True) as conn:
+        require_editable(conn, group_id)
+        existing = {r[0] for r in conn.execute("SELECT photo_id FROM invoice_pages WHERE group_id=?", (group_id,))}
+        if set(photo_ids) != existing or len(photo_ids) != len(existing):
+            raise HTTPException(400, "Include each photo from this invoice exactly once.")
+        conn.executemany("UPDATE invoice_pages SET page_order=? WHERE group_id=? AND photo_id=?",
+                         [(idx, group_id, pid) for idx, pid in enumerate(photo_ids, 1)])
+        _reindex_and_rebuild_batches(conn, group_id)
+    return db.get_group_detail(group_id) or {}

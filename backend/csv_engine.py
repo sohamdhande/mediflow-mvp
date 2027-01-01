@@ -1,0 +1,207 @@
+from __future__ import annotations
+
+import csv
+import io
+import re
+from contextlib import nullcontext
+from decimal import Decimal
+from zipfile import BadZipFile, ZipFile
+from typing import Any
+
+from backend import config, db
+
+
+def parse_template_file(filename: str, raw: bytes) -> tuple[list[str], list[str]]:
+    """
+    Parse a CSV or Excel (.xlsx) template file.
+    Returns (headers, first_populated_sample_row).
+    Preserves exact header names (including spelling/casing) and column order.
+    """
+    def sample(rows):
+        headers = []
+        values = []
+        missing = set()
+        for row in rows:
+            if not headers:
+                headers = ["" if cell is None else str(cell).strip("\ufeff\r\n") for cell in row]
+                if not any(h.strip() for h in headers):
+                    headers = []
+                    continue
+                if len(headers) < 2:
+                    raise ValueError("Template must have at least two columns.")
+                values = [""] * len(headers)
+                missing = set(range(len(headers)))
+                continue
+            for index in tuple(missing):
+                if index < len(row) and row[index] is not None and str(row[index]).strip():
+                    values[index] = str(row[index])
+                    missing.remove(index)
+            if not missing:
+                break
+        if not headers:
+            raise ValueError("Template has no headers.")
+        return headers, values
+
+    if filename.lower().endswith(".xlsx"):
+        from openpyxl import load_workbook
+        from xml.etree.ElementTree import ParseError
+
+        try:
+            with ZipFile(io.BytesIO(raw)) as archive:
+                if sum(part.file_size for part in archive.infolist()) > 64 * 1024 * 1024:
+                    raise ValueError("Expanded workbook exceeds 64 MB.")
+            wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+            try:
+                if wb.active is None:
+                    raise ValueError("Workbook has no active sheet.")
+                return sample(wb.active.iter_rows(values_only=True))
+            finally:
+                wb.close()
+        except (BadZipFile, KeyError, OSError, ParseError, IndexError, TypeError) as exc:
+            raise ValueError("Invalid Excel workbook.") from exc
+
+    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return sample(csv.reader(io.StringIO(raw.decode(encoding))))
+        except UnicodeDecodeError:
+            continue
+        except csv.Error as exc:
+            raise ValueError("Invalid CSV file.") from exc
+    raise ValueError("Unable to decode CSV file. Save it as UTF-8.")
+
+
+def _format_like_sample(value: Any, sample: str) -> str:
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return ""
+    sample_text = (sample or "").strip()
+    if not sample_text:
+        return text
+    num_re = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)$")
+    if not num_re.match(sample_text) or not num_re.match(text):
+        return text
+    # Leading-zero integer width preservation (e.g. "000010" or "00123")
+    if "." not in sample_text and re.match(r"^0\d+$", sample_text):
+        return text.zfill(len(sample_text)) if text.isdigit() else text
+    # Decimal precision preservation (e.g. "12.50" -> 2 decimals)
+    if "." in sample_text:
+        decimals = len(sample_text.split(".")[1])
+        try:
+            return f"{Decimal(text):.{decimals}f}"
+        except ValueError:
+            return text
+    return text
+
+
+def _get_field_value(source: str, header: dict[str, Any], item: dict[str, Any], supplier_code_map: dict[str, str]) -> Any:
+    if not source or source == "blank":
+        return ""
+    if source.startswith("header."):
+        return header.get(source.split(".", 1)[1]) or ""
+    if source.startswith("item."):
+        key = source.split(".", 1)[1]
+        val = item.get(key)
+        # Optionally resolve internal material code from supplier profile map ONLY when printed code is empty.
+        if key == "material_code" and not val and item.get("item_name"):
+            norm_name = item["item_name"].strip().lower()
+            mapped = supplier_code_map.get(norm_name)
+            if mapped:
+                return mapped
+        return "" if val is None else val
+    return ""
+
+
+def build_rows_for_template(
+    *,
+    template: dict[str, Any],
+    header: dict[str, Any],
+    items: list[dict[str, Any]],
+    supplier: dict[str, Any] | None = None,
+) -> tuple[list[str], list[list[str]]]:
+    headers: list[str] = template.get("headers") or []
+    sample_row: list[str] = template.get("sample_row") or []
+    mapping: dict[str, str] = template.get("mapping") or {}
+    raw_code_map = (supplier or {}).get("product_code_map") or {}
+    code_map = {str(k).strip().lower(): str(v).strip() for k, v in raw_code_map.items() if str(v).strip()}
+
+    output_rows: list[list[str]] = []
+    seq_start, seq_step = 10, 10
+    for idx, item in enumerate(items):
+        row: list[str] = []
+        for col_idx, col in enumerate(headers):
+            source = mapping.get(col, "blank")
+            sample = sample_row[col_idx] if col_idx < len(sample_row) else ""
+            if source == "blank":
+                row.append("")
+            elif source == "constant.value":
+                row.append(str(mapping.get(f"{col}__fixed", "")))
+            elif source == "system.sequence":
+                width = len(sample.strip()) if sample.strip().isdigit() else 6
+                row.append(str(seq_start + seq_step * idx).zfill(width))
+            else:
+                val = _get_field_value(source, header, item, code_map)
+                row.append(_format_like_sample(val, sample))
+        output_rows.append(row)
+    return headers, output_rows
+
+
+def render_csv_bytes(headers: list[str], rows: list[list[str]], encoding: str = "utf-8-sig") -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(headers)
+    writer.writerows(rows)
+    safe_encoding = encoding if encoding in ("utf-8-sig", "utf-8", "cp1252") else "utf-8-sig"
+    return buf.getvalue().encode(safe_encoding, errors="replace")
+
+
+def generate_and_store_export(
+    *,
+    group_id: str,
+    template: dict[str, Any],
+    header: dict[str, Any],
+    items: list[dict[str, Any]],
+    supplier: dict[str, Any] | None,
+    generated_by: str,
+    conn: Any = None,
+) -> dict[str, Any]:
+    config.ensure_data_dirs()
+    headers, rows = build_rows_for_template(
+        template=template,
+        header=header,
+        items=items,
+        supplier=supplier,
+    )
+    encoding = template.get("encoding") or "utf-8-sig"
+    csv_bytes = render_csv_bytes(headers, rows, encoding=encoding)
+
+    inv_no = header.get("invoice_number") or group_id
+    safe_inv = re.sub(r"[^a-zA-Z0-9_-]", "_", str(inv_no))[:60]
+    export_id = db.new_id("exp")
+    filename = f"{safe_inv}_MediVision.csv"
+    file_path = config.EXPORTS_DIR / f"{export_id}_{filename}"
+    file_path.write_bytes(csv_bytes)
+
+    now = db.utc_now()
+    with (nullcontext(conn) if conn is not None else db.get_conn()) as conn:
+        conn.execute(
+            """
+            INSERT INTO generated_exports
+            (id, group_id, template_id, filename, file_path, row_count, generated_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (export_id, group_id, template["id"], filename, str(file_path), len(rows), generated_by, now),
+        )
+        conn.execute(
+            "UPDATE invoice_groups SET status = 'exported', updated_at = ? WHERE id = ?",
+            (now, group_id),
+        )
+    return {
+        "id": export_id,
+        "group_id": group_id,
+        "template_id": template["id"],
+        "filename": filename,
+        "file_path": str(file_path),
+        "row_count": len(rows),
+        "csv_bytes": csv_bytes,
+    }
+

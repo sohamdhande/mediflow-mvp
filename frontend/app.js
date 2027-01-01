@@ -1,0 +1,1099 @@
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  photos: [], // queued local files before session upload
+  session: null, // active persisted ScanSession
+  selectedGroupId: null,
+  selectedPhotoId: null,
+  photoVariant: 'enhanced',
+  templates: [],
+  activeTemplateId: null,
+  suppliers: [],
+  editingItemId: null, // null when adding a new item
+  editingSupplierId: null,
+  maxPages: 40,
+  imagesPerRequest: 3,
+  cameraStream: null,
+  cameraFacing: 'environment',
+  cameraPermission: 'unknown',
+  deferredInstallPrompt: null,
+};
+
+const FIELDS = [
+  ['blank', 'Leave blank'],
+  ['header.supplier_name', 'Invoice · Supplier name'],
+  ['header.supplier_gstin', 'Invoice · Supplier GSTIN'],
+  ['header.invoice_number', 'Invoice · Invoice number'],
+  ['header.invoice_date', 'Invoice · Invoice date'],
+  ['header.due_date', 'Invoice · Payment due date'],
+  ['header.buyer_name', 'Invoice · Buyer / company name'],
+  ['header.buyer_gstin', 'Invoice · Buyer GSTIN'],
+  ['header.buyer_code', 'Invoice · Customer code'],
+  ['header.place_of_supply', 'Invoice · Place of supply'],
+  ['header.order_number', 'Invoice · Order number'],
+  ['header.irn', 'Invoice · IRN'],
+  ['header.taxable_total', 'Invoice · Taxable total'],
+  ['header.cgst_total', 'Invoice · CGST total'],
+  ['header.sgst_total', 'Invoice · SGST total'],
+  ['header.igst_total', 'Invoice · IGST total'],
+  ['header.round_off', 'Invoice · Round off'],
+  ['header.invoice_total', 'Invoice · Total invoice amount'],
+  ['item.material_code', 'Medicine · Material / item code'],
+  ['item.item_name', 'Medicine · Item name'],
+  ['item.hsn_code', 'Medicine · HSN code'],
+  ['item.pack', 'Medicine · Pack'],
+  ['item.batch_number', 'Medicine · Batch number'],
+  ['item.manufacturing_date', 'Medicine · Manufacturing date'],
+  ['item.expiry_date', 'Medicine · Expiry date'],
+  ['item.mrp', 'Medicine · MRP'],
+  ['item.ptr', 'Medicine · PTR'],
+  ['item.pts', 'Medicine · PTS'],
+  ['item.purchase_rate', 'Medicine · Purchase rate'],
+  ['item.billing_rate', 'Medicine · Billing rate'],
+  ['item.discount_percent', 'Medicine · Discount %'],
+  ['item.discount_amount', 'Medicine · Discount amount'],
+  ['item.paid_quantity', 'Medicine · Paid quantity'],
+  ['item.bonus_quantity', 'Medicine · Bonus quantity'],
+  ['item.invoice_quantity', 'Medicine · Printed invoice quantity'],
+  ['item.taxable_value', 'Medicine · Taxable value'],
+  ['item.cgst_rate', 'Medicine · CGST rate'],
+  ['item.cgst_amount', 'Medicine · CGST amount'],
+  ['item.sgst_rate', 'Medicine · SGST rate'],
+  ['item.sgst_amount', 'Medicine · SGST amount'],
+  ['item.igst_rate', 'Medicine · IGST rate'],
+  ['item.igst_amount', 'Medicine · IGST amount'],
+  ['item.net_amount', 'Medicine · Net amount'],
+  ['item.manufacturer_name', 'Medicine · Manufacturer name'],
+  ['system.sequence', 'System · Generated serial number'],
+  ['constant.value', 'Fixed value entered below'],
+];
+
+const HEADER_FIELDS = [
+  ['supplier_name', 'Supplier name'], ['supplier_gstin', 'Supplier GSTIN'],
+  ['invoice_number', 'Invoice number'], ['invoice_date', 'Invoice date'],
+  ['due_date', 'Payment due date'], ['buyer_name', 'Buyer / company name'],
+  ['buyer_gstin', 'Buyer GSTIN'], ['buyer_code', 'Customer code'],
+  ['place_of_supply', 'Place of supply'], ['order_number', 'Order number'],
+  ['taxable_total', 'Taxable total'], ['cgst_total', 'CGST total'],
+  ['sgst_total', 'SGST total'], ['igst_total', 'IGST total'],
+  ['round_off', 'Round off'], ['invoice_total', 'Invoice total'],
+];
+
+const ITEM_FIELDS = [
+  ['source_page', 'Source page'], ['material_code', 'Material code'],
+  ['item_name', 'Medicine name'], ['hsn_code', 'HSN code'],
+  ['pack', 'Pack'], ['manufacturer_name', 'Manufacturer'],
+  ['batch_number', 'Batch number'], ['manufacturing_date', 'Mfg date'],
+  ['expiry_date', 'Expiry date'], ['mrp', 'MRP'], ['ptr', 'PTR'], ['pts', 'PTS'],
+  ['purchase_rate', 'Purchase rate'], ['billing_rate', 'Billing rate'],
+  ['discount_percent', 'Discount %'], ['discount_amount', 'Discount amount'],
+  ['invoice_quantity', 'Printed qty'], ['paid_quantity', 'Paid qty'],
+  ['bonus_quantity', 'Bonus qty'], ['taxable_value', 'Taxable value'],
+  ['cgst_rate', 'CGST rate'], ['cgst_amount', 'CGST amt'],
+  ['sgst_rate', 'SGST rate'], ['sgst_amount', 'SGST amt'],
+  ['igst_rate', 'IGST rate'], ['igst_amount', 'IGST amt'],
+  ['net_amount', 'Net amount'],
+];
+
+function toast(message, duration = 3500) {
+  const el = $('toast');
+  el.textContent = message;
+  el.classList.add('show');
+  window.clearTimeout(toast.timer);
+  toast.timer = window.setTimeout(() => el.classList.remove('show'), duration);
+}
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+
+async function apiFetch(url, options = {}) {
+  const res = await fetch(url, options);
+  if (res.status === 401) {
+    window.location.replace('/login');
+    throw new Error('Authentication required.');
+  }
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch {}
+  if (!res.ok) {
+    throw new Error(data?.detail || text.trim() || `Request failed (HTTP ${res.status}).`);
+  }
+  return data;
+}
+
+function statusTagClass(status) {
+  if (status === 'verified' || status === 'approved' || status === 'exported' || status === 'succeeded') return 'tag-green';
+  if (status === 'error' || status === 'failed') return 'tag-red';
+  return 'tag-amber';
+}
+
+// --- Navigation & Mode UI ---
+
+function navigate(view) {
+  document.querySelectorAll('.view').forEach((el) => el.classList.toggle('active', el.id === `view-${view}`));
+  document.querySelectorAll('.nav-item, .mobile-nav-item[data-view]').forEach((el) => el.classList.toggle('active', el.dataset.view === view));
+  const titles = {scan: 'New scan', history: 'Scan history', suppliers: 'Supplier profiles', template: 'CSV templates'};
+  $('crumbCurrent').textContent = titles[view] || 'Scanner';
+  $('sidebar').classList.remove('open');
+  if (view === 'history') loadHistory();
+  if (view === 'suppliers') loadSuppliers();
+  if (view === 'template') loadTemplates();
+  window.scrollTo({top: 0, behavior: 'smooth'});
+}
+
+function isStandalonePWA() {
+  return window.matchMedia?.('(display-mode: standalone)').matches || window.navigator.standalone === true;
+}
+
+function isTouchDevice() {
+  return window.matchMedia?.('(pointer: coarse)').matches || /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+}
+
+function isCameraMode() {
+  return isStandalonePWA() || isTouchDevice();
+}
+
+function applyModeUI() {
+  const mobileOrPwa = isCameraMode();
+  document.body.classList.toggle('mode-pwa', mobileOrPwa);
+  document.body.classList.toggle('mode-desktop', !mobileOrPwa);
+  const title = $('uploadZoneTitle');
+  const desc = $('uploadZoneDesc');
+  const camBtn = $('cameraBtn');
+  const galBtn = $('galleryBtn');
+  const pill = $('cameraStatusPill');
+  if (mobileOrPwa) {
+    if (title) title.textContent = 'Capture or choose invoice photos';
+    if (desc) desc.textContent = 'Photograph all pages of one or more bills. MediFlow separates different suppliers automatically.';
+    if (camBtn) { camBtn.classList.add('button-primary'); camBtn.classList.remove('button-secondary'); }
+    if (galBtn) { galBtn.classList.add('button-secondary'); galBtn.classList.remove('button-primary'); galBtn.textContent = '＋ Add from gallery'; }
+    if (pill) pill.hidden = false;
+  } else {
+    if (title) title.textContent = 'Drop invoice images or choose a folder';
+    if (desc) desc.textContent = 'Drag & drop invoice photos directly onto this box, choose multiple files, or pick an entire folder.';
+    if (camBtn) { camBtn.classList.remove('button-primary'); camBtn.classList.add('button-secondary'); }
+    if (galBtn) { galBtn.classList.remove('button-secondary'); galBtn.classList.add('button-primary'); galBtn.textContent = '＋ Choose files'; }
+    if (pill) pill.hidden = true;
+  }
+}
+
+// --- Camera permission & live viewfinder ---
+
+function updateCameraStatusUI() {
+  const pill = $('cameraStatusPill');
+  const text = $('cameraStatusText');
+  if (!pill || !text) return;
+  pill.classList.remove('ready', 'denied');
+  if (state.cameraPermission === 'granted') { pill.classList.add('ready'); text.textContent = 'Camera ready'; }
+  else if (state.cameraPermission === 'denied') { pill.classList.add('denied'); text.textContent = 'Camera blocked'; }
+  else if (state.cameraPermission === 'unavailable') { text.textContent = 'Upload mode'; }
+  else { text.textContent = 'Enable camera'; }
+}
+
+async function detectCameraPermission() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    state.cameraPermission = 'unavailable'; updateCameraStatusUI(); return;
+  }
+  if (navigator.permissions?.query) {
+    try {
+      const s = await navigator.permissions.query({name: 'camera'});
+      state.cameraPermission = s.state;
+      s.onchange = () => { state.cameraPermission = s.state; updateCameraStatusUI(); };
+      updateCameraStatusUI(); return;
+    } catch {}
+  }
+  state.cameraPermission = localStorage.getItem('mediflow_camera_granted') === '1' ? 'granted' : 'prompt';
+  updateCameraStatusUI();
+}
+
+function showCameraPermissionModal(msg = '') {
+  const errEl = $('cameraPermError');
+  errEl.textContent = msg; errEl.hidden = !msg;
+  $('cameraPermissionModal').hidden = false;
+}
+
+function hideCameraPermissionModal() { $('cameraPermissionModal').hidden = true; }
+
+async function requestCameraPermission() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    state.cameraPermission = 'unavailable'; updateCameraStatusUI(); hideCameraPermissionModal(); return false;
+  }
+  const btn = $('enableCameraBtn'); btn.disabled = true; btn.textContent = 'Requesting access…';
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: {ideal: state.cameraFacing}}, audio: false});
+    stream.getTracks().forEach((t) => t.stop());
+    state.cameraPermission = 'granted';
+    localStorage.setItem('mediflow_camera_granted', '1');
+    sessionStorage.setItem('mediflow_camera_prompted', '1');
+    updateCameraStatusUI(); hideCameraPermissionModal();
+    toast('Camera enabled.');
+    return true;
+  } catch (err) {
+    const denied = err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError';
+    state.cameraPermission = denied ? 'denied' : 'unavailable'; updateCameraStatusUI();
+    showCameraPermissionModal(denied ? 'Camera blocked. Re-enable it in browser settings, or upload files.' : 'No camera detected. Use gallery/upload instead.');
+    return false;
+  } finally {
+    btn.disabled = false; btn.textContent = 'Enable camera';
+  }
+}
+
+function stopCameraStream() {
+  if (state.cameraStream) { state.cameraStream.getTracks().forEach((t) => t.stop()); state.cameraStream = null; }
+  const v = $('cameraVideo'); if (v) v.srcObject = null;
+}
+
+async function openCameraViewfinder() {
+  if (state.photos.length >= state.maxPages) return toast(`Maximum ${state.maxPages} pages per session.`);
+  if (!navigator.mediaDevices?.getUserMedia) return $('cameraInput').click();
+  stopCameraStream();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: {ideal: state.cameraFacing}, width: {ideal: 1920}, height: {ideal: 1080}}, audio: false});
+    state.cameraStream = stream;
+    state.cameraPermission = 'granted'; localStorage.setItem('mediflow_camera_granted', '1'); updateCameraStatusUI();
+    $('cameraVideo').srcObject = stream;
+    $('cameraPageBadge').textContent = `${state.photos.length} / ${state.maxPages}`;
+    $('cameraModal').hidden = false;
+  } catch (err) {
+    const denied = err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError';
+    if (denied) showCameraPermissionModal('Camera blocked. Allow permission in browser settings or upload files.');
+    else $('cameraInput').click();
+  }
+}
+
+function closeCameraViewfinder() { stopCameraStream(); $('cameraModal').hidden = true; }
+
+function captureFromViewfinder() {
+  if (state.photos.length >= state.maxPages) return toast(`Maximum ${state.maxPages} pages.`);
+  const video = $('cameraVideo'); if (!video.videoWidth) return;
+  const flash = $('cameraFlash'); flash.classList.remove('active'); void flash.offsetWidth; flash.classList.add('active');
+  const canvas = document.createElement('canvas'); canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+  canvas.toBlob((blob) => {
+    if (!blob) return;
+    const n = state.photos.length + 1;
+    state.photos.push({file: new File([blob], `invoice-page-${n}.jpg`, {type: 'image/jpeg'}), url: URL.createObjectURL(blob)});
+    renderPhotos(); $('cameraPageBadge').textContent = `${state.photos.length} / ${state.maxPages}`;
+    toast(`Captured page ${n}.`);
+  }, 'image/jpeg', 0.9);
+}
+
+// --- Upload Queue ---
+
+function addPhotos(files) {
+  const incoming = [...files];
+  const accepted = incoming.filter((f) => ['image/jpeg','image/png','image/webp'].includes(f.type) || /\.(jpe?g|png|webp)$/i.test(f.name || ''));
+  if (accepted.length !== incoming.length) toast('Only JPG, PNG and WEBP photographs are supported.');
+  if (accepted.length > 1) {
+    accepted.sort((a, b) => (a.webkitRelativePath || a.name || '').localeCompare(b.webkitRelativePath || b.name || '', undefined, {numeric: true, sensitivity: 'base'}));
+  }
+  let added = 0;
+  for (const file of accepted) {
+    if (state.photos.length >= state.maxPages) { toast(`Maximum ${state.maxPages} pages per session.`); break; }
+    if (file.size > 12 * 1024 * 1024) { toast(`${file.name} exceeds 12 MB.`); continue; }
+    state.photos.push({file, url: URL.createObjectURL(file)});
+    added += 1;
+  }
+  renderPhotos();
+  if (added > 0) toast(`Added ${added} page${added === 1 ? '' : 's'}.`);
+}
+
+function renderPhotos() {
+  const count = state.photos.length;
+  $('photoCounter').textContent = `${count} / ${state.maxPages} pages`;
+  $('photoList').innerHTML = state.photos.map((p, i) => `
+    <div class="photo-card">
+      <img src="${p.url}" alt="Page ${i+1}">
+      <div class="photo-controls">
+        <button class="move-photo" data-move-photo="${i}" data-direction="-1" ${i === 0 ? 'disabled' : ''}>↑</button>
+        <button class="move-photo" data-move-photo="${i}" data-direction="1" ${i === count-1 ? 'disabled' : ''}>↓</button>
+        <button class="remove-photo" data-remove-photo="${i}">×</button>
+      </div>
+      <div class="photo-label">Page ${i+1} · ${escapeHtml(p.file.name)}</div>
+    </div>`).join('');
+  $('clearPhotos').disabled = count === 0;
+  $('extractBtn').disabled = state.uploading || count === 0;
+  $('uploadOnlyBtn').disabled = state.uploading || count === 0;
+  $('extractHint').textContent = count ? `${count} photo${count === 1 ? '' : 's'} queued. Invoices from different suppliers will be separated automatically.` : 'Upload at least one photograph to begin.';
+  $('step1').classList.toggle('done', count > 0 || Boolean(state.session));
+}
+
+// --- Session Creation & Pipeline ---
+
+function setBusy(busy, label = 'Processing…') {
+  $('extractBtn').disabled = busy || state.photos.length === 0;
+  $('uploadOnlyBtn').disabled = busy || state.photos.length === 0;
+  $('extractBtn').innerHTML = busy ? `<span class="spinner"></span> ${escapeHtml(label)}` : `<span>✦</span> Process & separate invoices <span>→</span>`;
+}
+
+async function uploadSession(autoProcess) {
+  if (state.uploading || !state.photos.length) return;
+  state.uploading = true;
+  const queue = [...state.photos];
+  setBusy(true, autoProcess ? 'Classifying, grouping & extracting…' : 'Uploading & grouping…');
+  try {
+    const form = new FormData();
+    queue.forEach((p, idx) => form.append('files', p.file, p.file.name || `page-${idx+1}.jpg`));
+    form.append('auto_process', autoProcess ? 'true' : 'false');
+    const signature = JSON.stringify(queue.map(p => p.url));
+    if (state.uploadSignature !== signature) {
+      state.uploadSignature = signature;
+      state.uploadKey = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
+    form.append('idempotency_key', state.uploadKey);
+
+    let fresh = await apiFetch('/api/sessions', {method: 'POST', body: form});
+    if (['uploaded', 'failed'].includes(fresh.status)) {
+      fresh = await apiFetch(`/api/sessions/${fresh.id}/classify`, {method: 'POST'});
+    }
+    if (autoProcess && fresh.status === 'grouped') {
+      fresh = await apiFetch(`/api/sessions/${fresh.id}/extract`, {method: 'POST'});
+    }
+    queue.forEach((p) => URL.revokeObjectURL(p.url));
+    state.photos = state.photos.filter(p => !queue.includes(p));
+    state.uploadSignature = null;
+    renderPhotos();
+    openSession(fresh);
+    if (fresh.status === 'partial') return toast('Some batches failed. Review the errors and retry only failed batches.', 6000);
+    toast(`Detected ${fresh.groups.filter(g => !g.is_non_invoice).length} invoice group(s) across ${fresh.photo_count} pages.`, 5000);
+  } catch (err) {
+    toast(err.message, 6500);
+  } finally {
+    state.uploading = false;
+    setBusy(false);
+  }
+}
+
+function openSession(session) {
+  state.session = session;
+  $('sessionDashboard').hidden = false;
+  $('step1').classList.add('done');
+  $('step2').classList.add('done');
+  renderSessionDashboard();
+
+  const firstInvoice = (session.groups || []).find((g) => !g.is_non_invoice) || (session.groups || [])[0];
+  if (firstInvoice) {
+    if (!state.selectedGroupId || !session.groups.some((g) => g.id === state.selectedGroupId)) {
+      selectGroup(firstInvoice.id);
+    } else {
+      selectGroup(state.selectedGroupId);
+    }
+  } else {
+    $('reviewSection').hidden = true;
+  }
+  $('sessionDashboard').scrollIntoView({behavior: 'smooth', block: 'start'});
+}
+
+function renderSessionDashboard() {
+  const s = state.session;
+  if (!s) return;
+  $('sessionTitle').textContent = s.title || `Scan session ${s.id}`;
+  $('sessionMeta').textContent = `Status: ${s.status} · Created by ${s.created_by} · ${s.created_at}`;
+  const groups = s.groups || [];
+  $('reclassifySessionBtn').hidden = groups.length > 0 || s.status === 'classifying';
+  $('extractAllPendingBtn').disabled = !groups.some(g => g.batches?.some(b => ['pending', 'failed'].includes(b.status)));
+  const invGroups = groups.filter((g) => !g.is_non_invoice);
+  const failedBatches = groups.reduce((acc, g) => acc + (g.counts?.failed_batches || 0), 0);
+
+  $('sessionKpis').innerHTML = `
+    <div class="kpi-card"><strong>${s.photo_count}</strong><span>Photos uploaded</span></div>
+    <div class="kpi-card"><strong>${invGroups.length}</strong><span>Invoice groups</span></div>
+    <div class="kpi-card ${s.duplicate_uploads ? 'kpi-warn' : ''}"><strong>${s.duplicate_uploads || 0}</strong><span>Duplicate uploads</span></div>
+    <div class="kpi-card ${failedBatches ? 'kpi-err' : ''}"><strong>${failedBatches}</strong><span>Failed batches</span></div>
+  `;
+
+  $('groupsGrid').innerHTML = groups.map((g) => {
+    const h = g.header || {};
+    const active = g.id === state.selectedGroupId ? 'selected' : '';
+    const pageSummary = (g.pages || []).map((p) => p.printed_page_number ? `${p.printed_page_number}${p.printed_total_pages ? '/' + p.printed_total_pages : ''}` : `#${p.page_order}`).join(', ') || 'No pages';
+    return `
+      <div class="card group-card ${active}" data-select-group="${g.id}">
+        <div class="group-card-top">
+          <div class="group-card-title">${escapeHtml(h.supplier_name || g.label)}</div>
+          <span class="tag ${statusTagClass(g.status)}">${escapeHtml(g.status)}</span>
+        </div>
+        <div class="group-card-meta">
+          <div>Invoice: <strong>${escapeHtml(h.invoice_number || 'Missing')}</strong></div>
+          <div>GSTIN: ${escapeHtml(h.supplier_gstin || '—')}</div>
+          <div>Pages: ${escapeHtml(pageSummary)} (${g.counts?.pages || 0})</div>
+          <div>Items: ${g.counts?.items || 0} · Errors: ${g.counts?.errors || 0} · Reviews: ${g.counts?.reviews || 0}</div>
+        </div>
+        ${g.missing_pages?.length ? `<div class="group-warn-line">⚠ Missing page(s): ${g.missing_pages.join(', ')}</div>` : ''}
+        ${g.duplicate_invoice_warning ? `<div class="group-warn-line">⚠ Possible duplicate of earlier invoice</div>` : ''}
+        <div class="group-card-actions">
+          <button class="button button-primary button-sm" data-select-group="${g.id}" type="button">Review</button>
+          ${groups.length > 1 ? `<button class="button button-secondary button-sm" data-merge-from="${g.id}" type="button">Merge into…</button>` : ''}
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function getSelectedGroup() {
+  if (!state.session) return null;
+  return (state.session.groups || []).find((g) => g.id === state.selectedGroupId) || null;
+}
+
+function selectGroup(groupId) {
+  state.selectedGroupId = groupId;
+  const g = getSelectedGroup();
+  if (!g) { $('reviewSection').hidden = true; return; }
+  state.selectedPhotoId = g.pages?.[0]?.id || null;
+  $('reviewSection').hidden = false;
+  $('step3').classList.add('current');
+  renderSessionDashboard();
+  renderSelectedGroup();
+}
+
+function renderSelectedGroup() {
+  const g = getSelectedGroup();
+  if (!g) return;
+  const h = g.header || {};
+  $('reviewGroupTitle').textContent = h.supplier_name ? `${h.supplier_name}${h.invoice_number ? ' · ' + h.invoice_number : ''}` : g.label;
+  $('reviewGroupMeta').textContent = `${g.grouping_reason || ''} ${g.grouping_confidence != null ? `· Grouping confidence: ${Math.round(g.grouping_confidence * 100)}%` : ''}`;
+  $('groupStatusTag').textContent = g.status;
+  $('groupStatusTag').className = `tag ${statusTagClass(g.status)}`;
+  $('itemCountTag').textContent = `${(g.items || []).length} items`;
+  const openIssues = (g.issues || []).filter((i) => !i.acknowledged);
+  $('issueCountTag').textContent = `${openIssues.length} open issues`;
+  $('issueCountTag').className = `tag ${openIssues.some(i => i.severity === 'error') ? 'tag-red' : openIssues.length ? 'tag-amber' : 'tag-green'}`;
+
+  // Batch status strip with retry buttons
+  const batches = g.batches || [];
+  if (batches.length) {
+    $('batchStrip').hidden = false;
+    $('batchStrip').innerHTML = `<div class="batch-row"><span class="muted small"><strong>Extraction batches:</strong></span>${batches.map((b) => `
+      <span class="batch-pill ${statusTagClass(b.status)}">
+        Batch #${b.batch_index + 1} (p.${(b.page_numbers || []).join(',')}) · ${b.status}
+        ${b.status === 'failed' || b.status === 'pending' ? `<button class="batch-retry-btn" data-retry-batch="${b.id}" type="button">↻ Retry</button>` : ''}
+      </span>
+    `).join('')}</div>`;
+  } else {
+    $('batchStrip').hidden = true;
+  }
+
+  // Photo viewer
+  renderPhotoViewer(g);
+
+  // Header form
+  $('headerFields').innerHTML = HEADER_FIELDS.map(([key, label]) => `
+    <div class="field"><label>${escapeHtml(label)}</label><input data-header-field="${key}" value="${escapeHtml(h[key] ?? '')}" placeholder="Not detected"></div>
+  `).join('');
+
+  // Validation issues
+  const issues = g.issues || [];
+  $('warningsCard').hidden = issues.length === 0;
+  $('warningList').innerHTML = issues.map((iss) => `
+    <div class="issue-row ${iss.severity} ${iss.acknowledged ? 'acked' : ''}">
+      <span class="tag ${iss.severity === 'error' ? 'tag-red' : 'tag-amber'}">${iss.severity}</span>
+      <span class="issue-msg">${escapeHtml(iss.message)}</span>
+      ${iss.item_id || HEADER_FIELDS.some(([field]) => field === iss.field) ? `<button type="button" class="row-edit" data-edit-issue="${iss.id}">Edit</button>` : ''}
+      ${['INVALID_NUMBER', 'EMPTY_EXPORT_QUANTITY'].includes(iss.code) ? '' : iss.acknowledged ? '<span class="muted small">Confirmed</span>' : `<button class="button button-secondary button-sm" data-ack-issue="${iss.id}" type="button">Confirm</button>`}
+    </div>
+  `).join('');
+
+  // Items table
+  $('itemRows').innerHTML = (g.items || []).map((it) => `
+    <tr class="${it.is_duplicate_flag ? 'row-dup' : ''}">
+      <td><button class="page-chip-btn" data-view-photo="${it.source_photo_id || ''}" type="button">p.${it.source_page || '?'}</button></td>
+      <td><span class="tag ${statusTagClass(it.row_status)}">${it.row_status}</span>${it.is_duplicate_flag ? '<span class="tag tag-amber">dup?</span>' : ''}</td>
+      <td><div class="medicine-name">${escapeHtml(it.item_name || 'Unnamed')}</div><span class="sub-cell">${escapeHtml(it.material_code || 'No code')} · HSN ${escapeHtml(it.hsn_code || '—')}</span></td>
+      <td>${escapeHtml(it.pack || '—')}</td>
+      <td>${escapeHtml(it.batch_number || '—')}</td>
+      <td>${escapeHtml(it.expiry_date || '—')}</td>
+      <td>${escapeHtml(it.invoice_quantity ?? '—')}</td>
+      <td>${escapeHtml(it.paid_quantity ?? '—')}</td>
+      <td>${escapeHtml(it.bonus_quantity ?? '—')}</td>
+      <td>${escapeHtml(it.mrp ?? '—')}</td>
+      <td>${escapeHtml(it.ptr ?? '—')}</td>
+      <td>${escapeHtml(it.net_amount ?? '—')}</td>
+      <td><div class="row-actions"><button class="row-edit" data-edit-item="${it.id}" type="button">Edit</button><button class="row-delete" data-delete-item="${it.id}" type="button" title="Delete">×</button></div></td>
+    </tr>
+  `).join('');
+
+  // Template dropdown for this group
+  const tplSelect = $('groupTemplateSelect');
+  tplSelect.innerHTML = state.templates.map((t) => `<option value="${t.id}" ${t.id === g.template_id ? 'selected' : ''}>${escapeHtml(t.name)}</option>`).join('');
+
+  const canExport = g.status === 'approved' || g.status === 'exported';
+  $('exportReadyText').textContent = canExport ? 'Approved and ready to export' : openIssues.length ? 'Correct or confirm each open issue against the photo before approval' : 'Review and approve before exporting';
+  $('exportBtn').disabled = !canExport;
+  $('approveGroupBtn').disabled = canExport || openIssues.length > 0 || g.is_non_invoice || !g.items?.length ||
+    g.status === 'cancelled' || batches.some(b => b.status !== 'succeeded');
+  $('approveGroupBtn').textContent = canExport ? '✓ Approved' : '✓ Approve';
+}
+
+function renderPhotoViewer(g) {
+  const pages = g.pages || [];
+  if (!pages.length) {
+    $('fullPhoto').hidden = true;
+    $('viewerImage').src = '';
+    $('viewerCaption').textContent = 'No pages in this group.';
+    $('viewerThumbs').innerHTML = '';
+    $('pageTools').hidden = true;
+    return;
+  }
+  let current = pages.find((p) => p.id === state.selectedPhotoId) || pages[0];
+  state.selectedPhotoId = current.id;
+  $('viewerImage').src = state.photoVariant === 'enhanced' ? current.enhanced_url : current.original_url;
+  $('fullPhoto').hidden = false;
+  $('fullPhoto').href = $('viewerImage').src;
+  const direction = (current.preprocess_notes || []).find(note => /^(Rotated|Uncertain text orientation|Auto-rotation)/.test(note));
+  $('viewerCaption').textContent = `Page ${current.page_order} · ${current.original_filename} · ${current.doc_type}${current.is_duplicate_of ? ' (duplicate upload)' : ''}${direction && state.photoVariant === 'enhanced' ? ' · ' + direction : ''}`;
+  $('viewOriginalBtn').classList.toggle('active', state.photoVariant === 'original');
+  $('viewEnhancedBtn').classList.toggle('active', state.photoVariant === 'enhanced');
+
+  $('viewerThumbs').innerHTML = pages.map((p) => `
+    <button class="viewer-thumb ${p.id === current.id ? 'active' : ''}" data-select-photo="${p.id}" type="button">
+      <img src="${p.enhanced_url}" alt="p.${p.page_order}">
+      <span>p.${p.page_order}${p.role !== 'invoice_page' ? ' · ' + p.role : ''}</span>
+    </button>
+  `).join('');
+
+  const otherGroups = (state.session?.groups || []).filter((og) => og.id !== g.id);
+  $('movePageTarget').innerHTML = otherGroups.map((og) => `<option value="${og.id}">${escapeHtml(og.label)}</option>`).join('');
+  $('movePageBtn').disabled = otherGroups.length === 0;
+  $('pageRoleSelect').value = current.role || 'invoice_page';
+  $('pageTools').hidden = false;
+}
+
+// --- Reload helpers ---
+
+async function refreshSessionAndGroup(groupId = state.selectedGroupId) {
+  if (!state.session) return;
+  const fresh = await apiFetch(`/api/sessions/${state.session.id}`);
+  state.session = fresh;
+  if (groupId && fresh.groups.some((g) => g.id === groupId)) state.selectedGroupId = groupId;
+  else state.selectedGroupId = fresh.groups[0]?.id || null;
+  renderSessionDashboard();
+  renderSelectedGroup();
+}
+
+// --- Item Editor ---
+
+function openItemEditor(itemId = null) {
+  state.editingItemId = itemId;
+  const g = getSelectedGroup();
+  const item = itemId ? (g?.items || []).find((i) => i.id === itemId) : {};
+  $('itemModalTitle').textContent = itemId ? (item?.item_name || 'Edit medicine item') : 'Add medicine item';
+  $('itemModalFields').innerHTML = ITEM_FIELDS.map(([key, label]) => `
+    <div class="field"><label>${escapeHtml(label)}</label><input data-item-field="${key}" value="${escapeHtml(item?.[key] ?? '')}" placeholder="Not detected"></div>
+  `).join('');
+  const source = g?.pages?.find(page => page.id === item?.source_photo_id);
+  $('editItemPhoto').hidden = !source;
+  if (source) {
+    $('editItemPhoto').href = state.photoVariant === 'enhanced' ? source.enhanced_url : source.original_url;
+    $('editItemPhoto').textContent = `Open page ${source.page_order} at full size ↗`;
+  }
+  $('itemModal').hidden = false;
+}
+
+function closeItemEditor() { $('itemModal').hidden = true; state.editingItemId = null; }
+
+async function saveItemEditor() {
+  const g = getSelectedGroup(); if (!g) return;
+  const payload = {};
+  document.querySelectorAll('[data-item-field]').forEach((el) => {
+    const val = el.value.trim();
+    payload[el.dataset.itemField] = val === '' ? null : (el.dataset.itemField === 'source_page' ? Number(val) : val);
+  });
+  try {
+    if (state.editingItemId) {
+      await apiFetch(`/api/items/${state.editingItemId}`, {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+      toast('Medicine row updated.');
+    } else {
+      await apiFetch(`/api/groups/${g.id}/items`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+      toast('Medicine row added.');
+    }
+    closeItemEditor();
+    await refreshSessionAndGroup(g.id);
+  } catch (err) { toast(err.message); }
+}
+
+// --- History ---
+
+async function loadHistory() {
+  try {
+    const data = await apiFetch('/api/sessions');
+    const sessions = data.sessions || [];
+    if (!sessions.length) {
+      $('historyList').innerHTML = '<div class="muted small" style="padding:20px">No scan sessions saved yet. Upload an invoice to get started.</div>';
+      return;
+    }
+    $('historyList').innerHTML = sessions.map((s) => `
+      <div class="history-item">
+        <div>
+          <div class="history-title">${escapeHtml(s.title || s.id)} <span class="tag ${statusTagClass(s.status)}">${escapeHtml(s.status)}</span></div>
+          <div class="muted small">${s.photo_count} photos · ${(s.groups || []).length} group(s) · ${s.created_by} · ${s.created_at}</div>
+        </div>
+        <div class="action-btn-group">
+          <button class="button button-primary button-sm" data-open-session="${s.id}" type="button">Open</button>
+          <button class="button button-secondary button-sm danger-text" data-delete-session="${s.id}" type="button">Delete</button>
+        </div>
+      </div>
+    `).join('');
+  } catch (err) { toast(err.message); }
+}
+
+// --- Suppliers ---
+
+async function loadSuppliers() {
+  try {
+    const data = await apiFetch('/api/suppliers');
+    state.suppliers = data.suppliers || [];
+    if (!state.suppliers.length) {
+      $('suppliersList').innerHTML = '<div class="muted small" style="padding:20px">No supplier profiles yet. Add one to auto-assign templates and product codes by GSTIN.</div>';
+      return;
+    }
+    $('suppliersList').innerHTML = state.suppliers.map((s) => `
+      <div class="history-item">
+        <div>
+          <div class="history-title">${escapeHtml(s.name)} <span class="muted small">${escapeHtml(s.gstin || 'No GSTIN')}</span></div>
+          <div class="muted small">${escapeHtml(s.layout_notes || 'No layout notes')} · ${Object.keys(s.product_code_map || {}).length} code mapping(s)</div>
+        </div>
+        <div class="action-btn-group">
+          <button class="button button-secondary button-sm" data-edit-supplier="${s.id}" type="button">Edit</button>
+          <button class="button button-secondary button-sm danger-text" data-delete-supplier="${s.id}" type="button">Delete</button>
+        </div>
+      </div>
+    `).join('');
+  } catch (err) { toast(err.message); }
+}
+
+function openSupplierModal(supplier = null) {
+  state.editingSupplierId = supplier?.id || null;
+  $('supplierModalTitle').textContent = supplier ? 'Edit supplier profile' : 'Add supplier profile';
+  $('supName').value = supplier?.name || '';
+  $('supGstin').value = supplier?.gstin || '';
+  $('supDateFmt').value = supplier?.default_date_format || '';
+  $('supNotes').value = supplier?.layout_notes || '';
+  $('supCodeMap').value = JSON.stringify(supplier?.product_code_map || {}, null, 2);
+  $('supTemplate').innerHTML = '<option value="">Default template</option>' + state.templates.map((t) => `<option value="${t.id}" ${t.id === supplier?.default_template_id ? 'selected' : ''}>${escapeHtml(t.name)}</option>`).join('');
+  $('supplierModal').hidden = false;
+}
+
+async function saveSupplier() {
+  let codeMap = {};
+  try { codeMap = JSON.parse($('supCodeMap').value.trim() || '{}'); } catch { return toast('Product code map must be valid JSON.'); }
+  const payload = {
+    name: $('supName').value.trim(),
+    gstin: $('supGstin').value.trim() || null,
+    default_date_format: $('supDateFmt').value.trim() || null,
+    default_template_id: $('supTemplate').value || null,
+    layout_notes: $('supNotes').value.trim() || null,
+    product_code_map: codeMap,
+  };
+  if (!payload.name) return toast('Supplier name is required.');
+  try {
+    if (state.editingSupplierId) {
+      await apiFetch(`/api/suppliers/${state.editingSupplierId}`, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+    } else {
+      await apiFetch('/api/suppliers', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+    }
+    $('supplierModal').hidden = true;
+    await loadSuppliers();
+    toast('Supplier profile saved.');
+  } catch (err) { toast(err.message); }
+}
+
+// --- Multi-Template Manager ---
+
+async function loadTemplates() {
+  try {
+    const data = await apiFetch('/api/templates');
+    state.templates = data.templates || [];
+    if (!state.activeTemplateId || !state.templates.some((t) => t.id === state.activeTemplateId)) {
+      state.activeTemplateId = (state.templates.find((t) => t.is_default) || state.templates[0])?.id || null;
+    }
+    renderTemplatesView();
+  } catch (err) { toast(err.message); }
+}
+
+function getActiveTemplate() {
+  return state.templates.find((t) => t.id === state.activeTemplateId) || null;
+}
+
+function renderTemplatesView() {
+  $('savedTemplatesList').innerHTML = state.templates.map((t) => `
+    <button class="tpl-list-item ${t.id === state.activeTemplateId ? 'active' : ''}" data-select-tpl="${t.id}" type="button">
+      <span><strong>${escapeHtml(t.name)}</strong><br><small class="muted">${t.headers.length} columns</small></span>
+      ${t.is_default ? '<span class="tag tag-green">Default</span>' : ''}
+    </button>
+  `).join('');
+
+  const tpl = getActiveTemplate();
+  if (!tpl) return;
+  $('templateDetailName').textContent = tpl.name;
+  $('templateColumnCount').textContent = tpl.headers.length;
+  const mapped = tpl.headers.filter((h) => (tpl.mapping[h] || 'blank') !== 'blank').length;
+  $('templateMappedCount').textContent = mapped;
+  $('templateUnmappedCount').textContent = tpl.headers.length - mapped;
+  $('headerChips').innerHTML = tpl.headers.map((h) => `<span class="header-chip">${escapeHtml(h)}</span>`).join('');
+  $('mappingRows').innerHTML = tpl.headers.map((header, idx) => {
+    const selected = tpl.mapping[header] || 'blank';
+    const fixed = tpl.mapping[`${header}__fixed`] || '';
+    const opts = FIELDS.map(([val, lbl]) => `<option value="${val}" ${selected === val ? 'selected' : ''}>${escapeHtml(lbl)}</option>`).join('');
+    return `<tr><td>${escapeHtml(header)}</td><td><select class="mapping-select" data-map-header="${idx}">${opts}</select></td><td><input data-fixed-header="${idx}" value="${escapeHtml(fixed)}" placeholder="Fixed value" ${selected === 'constant.value' ? '' : 'disabled'}></td></tr>`;
+  }).join('');
+}
+
+async function saveActiveTemplateMapping() {
+  const tpl = getActiveTemplate(); if (!tpl) return;
+  document.querySelectorAll('[data-map-header]').forEach((el) => { tpl.mapping[tpl.headers[Number(el.dataset.mapHeader)]] = el.value; });
+  document.querySelectorAll('[data-fixed-header]').forEach((el) => { tpl.mapping[`${tpl.headers[Number(el.dataset.fixedHeader)]}__fixed`] = el.value; });
+  try {
+    await apiFetch(`/api/templates/${tpl.id}`, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name: tpl.name, mapping: tpl.mapping, encoding: tpl.encoding || 'utf-8-sig'})});
+    await loadTemplates();
+    toast('Template mapping saved to server.');
+  } catch (err) { toast(err.message); }
+}
+
+// --- Auth & Health ---
+
+async function loadCurrentUser() {
+  try {
+    const data = await apiFetch('/api/auth/me');
+    const u = data.user || {};
+    const label = u.name || u.username || 'MF';
+    $('userAvatar').textContent = label.split(/\s+/).filter(Boolean).map((w) => w[0]).join('').slice(0, 2).toUpperCase() || 'MF';
+    $('userAvatar').title = `${label} (${u.role || 'operator'})`;
+    return true;
+  } catch { return false; }
+}
+
+async function checkHealth() {
+  try {
+    const data = await apiFetch('/api/health');
+    state.maxPages = Number(data.max_session_photos || data.max_invoice_pages || 40);
+    state.imagesPerRequest = Number(data.images_per_request || 3);
+    renderPhotos();
+    $('aiStatus').classList.toggle('online', Boolean(data.ai_configured));
+    const modelLabel = {nvidia: 'Nemotron Omni', zai: 'GLM-4.6V-Flash', groq: 'Groq', openai: 'OpenAI'}[data.ai_provider];
+    $('aiStatus').title = data.ai_configured ? data.model : 'AI not configured';
+    $('aiStatus').innerHTML = `<span class="status-dot"></span><span>${data.ai_configured ? escapeHtml(modelLabel) : 'AI not configured'}</span>`;
+    const trial = data.ai_provider === 'nvidia';
+    $('apiNotice').hidden = Boolean(data.ai_configured) && !trial;
+    if (trial) {
+      $('apiNotice').textContent = (data.ai_configured ? '' : 'Set NVIDIA_API_KEY on the server. ') +
+        'NVIDIA trial for synthetic invoices only. Do not upload real financial, personal or confidential data.';
+    }
+  } catch {
+    $('aiStatus').innerHTML = '<span class="status-dot"></span><span>Backend unavailable</span>';
+  }
+}
+
+// --- Event Wiring ---
+
+function wireEvents() {
+  document.querySelectorAll('.nav-item, .mobile-nav-item[data-view]').forEach((b) => b.addEventListener('click', () => navigate(b.dataset.view)));
+  $('mobileMenu').addEventListener('click', () => $('sidebar').classList.toggle('open'));
+  $('logoutBtn').addEventListener('click', async () => { await fetch('/api/auth/logout', {method: 'POST'}); window.location.replace('/login'); });
+
+  // Upload & camera
+  $('cameraBtn').addEventListener('click', openCameraViewfinder);
+  $('mobileQuickScan')?.addEventListener('click', () => { navigate('scan'); openCameraViewfinder(); });
+  $('cameraStatusPill')?.addEventListener('click', () => state.cameraPermission === 'granted' ? openCameraViewfinder() : showCameraPermissionModal());
+  $('enableCameraBtn')?.addEventListener('click', requestCameraPermission);
+  $('skipCameraBtn')?.addEventListener('click', () => { sessionStorage.setItem('mediflow_camera_prompted', '1'); hideCameraPermissionModal(); $('galleryInput').click(); });
+  $('closeCameraModal')?.addEventListener('click', closeCameraViewfinder);
+  $('cameraDoneBtn')?.addEventListener('click', closeCameraViewfinder);
+  $('flipCameraBtn')?.addEventListener('click', async () => { state.cameraFacing = state.cameraFacing === 'environment' ? 'user' : 'environment'; await openCameraViewfinder(); });
+  $('capturePhotoBtn')?.addEventListener('click', captureFromViewfinder);
+  $('cameraGalleryFallback')?.addEventListener('click', () => { closeCameraViewfinder(); $('galleryInput').click(); });
+
+  $('galleryBtn').addEventListener('click', () => $('galleryInput').click());
+  $('folderBtn')?.addEventListener('click', () => $('folderInput').click());
+  $('cameraInput').addEventListener('change', (e) => { addPhotos(e.target.files); e.target.value = ''; });
+  $('galleryInput').addEventListener('change', (e) => { addPhotos(e.target.files); e.target.value = ''; });
+  $('folderInput')?.addEventListener('change', (e) => { addPhotos(e.target.files); e.target.value = ''; });
+  $('photoList').addEventListener('click', (e) => {
+    const move = e.target.closest('[data-move-photo]');
+    if (move) {
+      const i = Number(move.dataset.movePhoto), n = i + Number(move.dataset.direction);
+      if (n >= 0 && n < state.photos.length) { [state.photos[i], state.photos[n]] = [state.photos[n], state.photos[i]]; renderPhotos(); }
+      return;
+    }
+    const rm = e.target.closest('[data-remove-photo]');
+    if (rm) { const i = Number(rm.dataset.removePhoto); URL.revokeObjectURL(state.photos[i].url); state.photos.splice(i, 1); renderPhotos(); }
+  });
+  $('clearPhotos').addEventListener('click', () => { state.photos.forEach((p) => URL.revokeObjectURL(p.url)); state.photos = []; renderPhotos(); });
+  $('dropZone').addEventListener('dragover', (e) => { e.preventDefault(); $('dropZone').classList.add('dragging'); });
+  $('dropZone').addEventListener('dragleave', () => $('dropZone').classList.remove('dragging'));
+  $('dropZone').addEventListener('drop', (e) => { e.preventDefault(); $('dropZone').classList.remove('dragging'); addPhotos(e.dataTransfer.files); });
+
+  $('extractBtn').addEventListener('click', () => uploadSession(true));
+  $('uploadOnlyBtn').addEventListener('click', () => uploadSession(false));
+
+  // Session actions
+  $('reclassifySessionBtn').addEventListener('click', async () => {
+    if (!state.session) return;
+    toast('Re-running page classification and grouping…');
+    try { openSession(await apiFetch(`/api/sessions/${state.session.id}/classify`, {method: 'POST'})); } catch (err) { toast(err.message); }
+  });
+  $('extractAllPendingBtn').addEventListener('click', async () => {
+    if (!state.session) return;
+    toast('Extracting all pending/failed batches…');
+    try { openSession(await apiFetch(`/api/sessions/${state.session.id}/extract`, {method: 'POST'})); toast(state.session.status === 'partial' ? 'Some batches failed. Review the errors.' : 'Batch extraction complete.'); } catch (err) { toast(err.message); }
+  });
+  $('newGroupBtn').addEventListener('click', async () => {
+    if (!state.session) return;
+    const label = window.prompt('Name for the new invoice group:', 'Manual invoice group');
+    if (!label) return;
+    try {
+      const grp = await apiFetch(`/api/sessions/${state.session.id}/groups`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({label})});
+      await refreshSessionAndGroup(grp.id);
+    } catch (err) { toast(err.message); }
+  });
+  $('groupsGrid').addEventListener('click', async (e) => {
+    const mergeBtn = e.target.closest('[data-merge-from]');
+    if (mergeBtn) {
+      e.stopPropagation();
+      const srcId = mergeBtn.dataset.mergeFrom;
+      const others = (state.session?.groups || []).filter((g) => g.id !== srcId);
+      if (!others.length) return;
+      const choice = window.prompt(`Merge into which group?\n${others.map((g, i) => `${i + 1}: ${g.label}`).join('\n')}`, '1');
+      const idx = Number(choice) - 1;
+      if (!Number.isInteger(idx) || !others[idx]) return;
+      try {
+        const merged = await apiFetch('/api/groups/merge', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({source_group_id: srcId, target_group_id: others[idx].id})});
+        await refreshSessionAndGroup(merged.id);
+        toast('Groups merged.');
+      } catch (err) { toast(err.message); }
+      return;
+    }
+    const card = e.target.closest('[data-select-group]');
+    if (card) selectGroup(card.dataset.selectGroup);
+  });
+
+  // Group review actions
+  $('batchStrip').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-retry-batch]'); if (!btn) return;
+    btn.disabled = true; btn.textContent = 'Retrying…';
+    try {
+      const {result} = await apiFetch(`/api/batches/${btn.dataset.retryBatch}/retry`, {method: 'POST'});
+      await refreshSessionAndGroup();
+      toast(result.status === 'succeeded' ? 'Batch completed.' : (result.error || 'Batch cancelled.'));
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = '↻ Retry';
+      toast(err.message);
+    }
+  });
+  $('viewOriginalBtn').addEventListener('click', () => { state.photoVariant = 'original'; const g = getSelectedGroup(); if (g) renderPhotoViewer(g); });
+  $('viewEnhancedBtn').addEventListener('click', () => { state.photoVariant = 'enhanced'; const g = getSelectedGroup(); if (g) renderPhotoViewer(g); });
+  $('viewerThumbs').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-select-photo]'); if (!b) return;
+    state.selectedPhotoId = b.dataset.selectPhoto; const g = getSelectedGroup(); if (g) renderPhotoViewer(g);
+  });
+  $('movePageBtn').addEventListener('click', async () => {
+    const g = getSelectedGroup(), targetId = $('movePageTarget').value;
+    if (!g || !state.selectedPhotoId || !targetId) return;
+    try {
+      await apiFetch(`/api/groups/${g.id}/move-page`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({photo_id: state.selectedPhotoId, target_group_id: targetId})});
+      await refreshSessionAndGroup(g.id); toast('Page moved.');
+    } catch (err) { toast(err.message); }
+  });
+  $('splitPageBtn').addEventListener('click', async () => {
+    const g = getSelectedGroup(); if (!g || !state.selectedPhotoId) return;
+    try {
+      const ng = await apiFetch(`/api/groups/${g.id}/split`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({photo_ids: [state.selectedPhotoId]})});
+      await refreshSessionAndGroup(ng.id); toast('Page split into a new invoice group.');
+    } catch (err) { toast(err.message); }
+  });
+  $('pageRoleSelect').addEventListener('change', async () => {
+    const g = getSelectedGroup(); if (!g || !state.selectedPhotoId) return;
+    try {
+      await apiFetch(`/api/groups/${g.id}/pages/${state.selectedPhotoId}`, {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({role: $('pageRoleSelect').value})});
+      await refreshSessionAndGroup(g.id); toast('Page role updated.');
+    } catch (err) { toast(err.message); }
+  });
+  $('saveHeaderBtn').addEventListener('click', async () => {
+    const g = getSelectedGroup(); if (!g) return;
+    const payload = {};
+    document.querySelectorAll('[data-header-field]').forEach((el) => { payload[el.dataset.headerField] = el.value.trim() || null; });
+    try {
+      await apiFetch(`/api/groups/${g.id}/header`, {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+      await refreshSessionAndGroup(g.id); toast('Header saved & revalidated.');
+    } catch (err) { toast(err.message); }
+  });
+  $('warningList').addEventListener('click', async (e) => {
+    const edit = e.target.closest('[data-edit-issue]');
+    if (edit) {
+      const issue = getSelectedGroup()?.issues.find(i => i.id === edit.dataset.editIssue);
+      if (!issue) return;
+      if (issue.item_id) openItemEditor(issue.item_id);
+      const key = issue.item_id ? 'itemField' : 'headerField';
+      const container = issue.item_id ? $('itemModalFields') : $('headerFields');
+      const input = [...container.querySelectorAll('input')].find(el => el.dataset[key] === issue.field);
+      if (input) {
+        input.focus();
+        input.select();
+      }
+      return;
+    }
+    const btn = e.target.closest('[data-ack-issue]'); if (!btn) return;
+    try { await apiFetch(`/api/issues/${btn.dataset.ackIssue}/acknowledge`, {method: 'POST'}); await refreshSessionAndGroup(); toast('Warning confirmed.'); } catch (err) { toast(err.message); }
+  });
+  $('itemRows').addEventListener('click', async (e) => {
+    const pbtn = e.target.closest('[data-view-photo]');
+    if (pbtn && pbtn.dataset.viewPhoto) { state.selectedPhotoId = pbtn.dataset.viewPhoto; const g = getSelectedGroup(); if (g) renderPhotoViewer(g); return; }
+    const ed = e.target.closest('[data-edit-item]');
+    if (ed) return openItemEditor(ed.dataset.editItem);
+    const del = e.target.closest('[data-delete-item]');
+    if (del) {
+      try { await apiFetch(`/api/items/${del.dataset.deleteItem}`, {method: 'DELETE'}); await refreshSessionAndGroup(); toast('Medicine row deleted.'); } catch (err) { toast(err.message); }
+    }
+  });
+  $('addItemBtn').addEventListener('click', () => openItemEditor(null));
+  $('closeItemModal').addEventListener('click', closeItemEditor);
+  $('cancelItemEdit').addEventListener('click', closeItemEditor);
+  $('saveItemEdit').addEventListener('click', saveItemEditor);
+  $('itemModal').addEventListener('click', (e) => { if (e.target === $('itemModal')) closeItemEditor(); });
+
+  $('groupTemplateSelect').addEventListener('change', async () => {
+    const g = getSelectedGroup(); if (!g) return;
+    try { await apiFetch(`/api/groups/${g.id}/template?template_id=${encodeURIComponent($('groupTemplateSelect').value)}`, {method: 'PATCH'}); await refreshSessionAndGroup(g.id); } catch (err) { toast(err.message); }
+  });
+  $('previewExportBtn').addEventListener('click', async () => {
+    const g = getSelectedGroup(); if (!g) return;
+    try {
+      const data = await apiFetch(`/api/groups/${g.id}/preview-export`, {method: 'POST'});
+      $('previewModalTitle').textContent = `${data.template_name} (${data.total_rows} rows)`;
+      $('previewTableWrap').innerHTML = `<table class="review-table"><thead><tr>${data.headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead><tbody>${data.rows.map((r) => `<tr>${r.map((c) => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+      $('previewModal').hidden = false;
+    } catch (err) { toast(err.message); }
+  });
+  $('closePreviewModal').addEventListener('click', () => $('previewModal').hidden = true);
+  $('closePreviewBtn').addEventListener('click', () => $('previewModal').hidden = true);
+  $('approveGroupBtn').addEventListener('click', async () => {
+    const g = getSelectedGroup(); if (!g) return;
+    try {
+      await apiFetch(`/api/groups/${g.id}/approve`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({notes: 'Operator approved'})});
+      await refreshSessionAndGroup(g.id); toast('Invoice approved for export.');
+    } catch (err) {
+      await refreshSessionAndGroup(g.id).catch(() => {});
+      toast(err.message, 5500);
+    }
+  });
+  $('exportBtn').addEventListener('click', async () => {
+    const g = getSelectedGroup(); if (!g) return;
+    try {
+      const res = await fetch(`/api/groups/${g.id}/export`, {method: 'POST'});
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.detail || `Export failed (HTTP ${res.status}).`);
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get('content-disposition') || '';
+      const match = cd.match(/filename="([^"]+)"/);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = match ? match[1] : 'MediVision.csv';
+      document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+      $('step4').classList.add('done');
+      await refreshSessionAndGroup(g.id);
+      toast('CSV exported and archived.');
+    } catch (err) { toast(err.message, 5500); }
+  });
+
+  // History
+  $('historyList').addEventListener('click', async (e) => {
+    const openBtn = e.target.closest('[data-open-session]');
+    if (openBtn) {
+      try { const s = await apiFetch(`/api/sessions/${openBtn.dataset.openSession}`); navigate('scan'); openSession(s); } catch (err) { toast(err.message); }
+      return;
+    }
+    const delBtn = e.target.closest('[data-delete-session]');
+    if (delBtn && window.confirm('Delete this scan session and its stored photos?')) {
+      try { await apiFetch(`/api/sessions/${delBtn.dataset.deleteSession}`, {method: 'DELETE'}); await loadHistory(); toast('Session deleted.'); } catch (err) { toast(err.message); }
+    }
+  });
+
+  // Suppliers
+  $('newSupplierBtn').addEventListener('click', () => openSupplierModal(null));
+  $('closeSupplierModal').addEventListener('click', () => $('supplierModal').hidden = true);
+  $('cancelSupplierBtn').addEventListener('click', () => $('supplierModal').hidden = true);
+  $('saveSupplierBtn').addEventListener('click', saveSupplier);
+  $('suppliersList').addEventListener('click', async (e) => {
+    const ed = e.target.closest('[data-edit-supplier]');
+    if (ed) return openSupplierModal(state.suppliers.find((s) => s.id === ed.dataset.editSupplier));
+    const del = e.target.closest('[data-delete-supplier]');
+    if (del && window.confirm('Delete this supplier profile?')) {
+      try { await apiFetch(`/api/suppliers/${del.dataset.deleteSupplier}`, {method: 'DELETE'}); await loadSuppliers(); toast('Supplier deleted.'); } catch (err) { toast(err.message); }
+    }
+  });
+
+  // Templates
+  $('templateInput').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0]; if (!file) return;
+    const form = new FormData(); form.append('file', file);
+    try {
+      const tpl = await apiFetch('/api/templates/upload', {method: 'POST', body: form});
+      state.activeTemplateId = tpl.id;
+      await loadTemplates();
+      toast(`Uploaded template "${tpl.name}".`);
+    } catch (err) { toast(err.message); }
+    e.target.value = '';
+  });
+  $('savedTemplatesList').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-select-tpl]'); if (!b) return;
+    state.activeTemplateId = b.dataset.selectTpl; renderTemplatesView();
+  });
+  $('mappingRows').addEventListener('change', (e) => {
+    const tpl = getActiveTemplate(); if (!tpl || !e.target.matches('[data-map-header]')) return;
+    const col = tpl.headers[Number(e.target.dataset.mapHeader)];
+    const fixed = document.querySelector(`[data-fixed-header="${e.target.dataset.mapHeader}"]`);
+    if (fixed) fixed.disabled = e.target.value !== 'constant.value';
+    tpl.mapping[col] = e.target.value;
+  });
+  $('mappingRows').addEventListener('input', (e) => {
+    const tpl = getActiveTemplate(); if (!tpl || !e.target.matches('[data-fixed-header]')) return;
+    tpl.mapping[`${tpl.headers[Number(e.target.dataset.fixedHeader)]}__fixed`] = e.target.value;
+  });
+  $('saveMappingBtn').addEventListener('click', saveActiveTemplateMapping);
+  $('setDefaultTplBtn').addEventListener('click', async () => {
+    const tpl = getActiveTemplate(); if (!tpl) return;
+    try { await apiFetch(`/api/templates/${tpl.id}`, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name: tpl.name, mapping: tpl.mapping, is_default: true})}); await loadTemplates(); toast('Default template updated.'); } catch (err) { toast(err.message); }
+  });
+  $('deleteTplBtn').addEventListener('click', async () => {
+    const tpl = getActiveTemplate(); if (!tpl || !window.confirm(`Delete template "${tpl.name}"?`)) return;
+    try { await apiFetch(`/api/templates/${tpl.id}`, {method: 'DELETE'}); state.activeTemplateId = null; await loadTemplates(); toast('Template deleted.'); } catch (err) { toast(err.message); }
+  });
+  $('autoMapBtn').addEventListener('click', () => toast('New templates are auto-mapped on upload. Adjust any column below and click Save.'));
+
+  // PWA install & global shortcuts
+  window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); state.deferredInstallPrompt = e; $('installPwaBtn').hidden = false; });
+  $('installPwaBtn')?.addEventListener('click', async () => {
+    if (!state.deferredInstallPrompt) return;
+    state.deferredInstallPrompt.prompt(); await state.deferredInstallPrompt.userChoice.catch(() => {});
+    state.deferredInstallPrompt = null; $('installPwaBtn').hidden = true;
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (!$('itemModal').hidden) closeItemEditor();
+      else if (!$('cameraModal').hidden) closeCameraViewfinder();
+      else if (!$('previewModal').hidden) $('previewModal').hidden = true;
+      else if (!$('supplierModal').hidden) $('supplierModal').hidden = true;
+      else if (!$('cameraPermissionModal').hidden) hideCameraPermissionModal();
+    } else if ((e.key === ' ' || e.key === 'Enter') && !$('cameraModal').hidden && document.activeElement?.tagName !== 'BUTTON') {
+      e.preventDefault(); captureFromViewfinder();
+    }
+  });
+}
+
+async function init() {
+  wireEvents();
+  applyModeUI();
+  const ok = await loadCurrentUser();
+  if (!ok) return;
+  await loadTemplates();
+  checkHealth();
+  if (isCameraMode()) {
+    await detectCameraPermission();
+    const alreadyPrompted = sessionStorage.getItem('mediflow_camera_prompted') === '1';
+    if (!alreadyPrompted && state.cameraPermission === 'prompt') showCameraPermissionModal();
+  }
+  if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+}
+
+document.addEventListener('DOMContentLoaded', init);

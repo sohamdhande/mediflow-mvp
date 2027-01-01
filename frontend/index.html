@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#10251f">
+  <meta name="description" content="Page-aware, multi-invoice AI pharmaceutical purchase scanner and MediVision CSV exporter.">
+  <title>MediFlow — Purchase Scanner</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/static/icons/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/theme.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">M</div>
+        <div><div class="brand-name">MediFlow</div><div class="brand-sub">WHOLESALE TOOLS</div></div>
+      </div>
+      <div class="workspace-label">WORKSPACE</div>
+      <nav class="nav-list" aria-label="Main navigation">
+        <button class="nav-item active" data-view="scan" type="button"><span class="nav-icon">▧</span><span>Purchase scanner</span></button>
+        <button class="nav-item" data-view="history" type="button"><span class="nav-icon">◷</span><span>Scan history</span></button>
+        <button class="nav-item" data-view="suppliers" type="button"><span class="nav-icon">◈</span><span>Supplier profiles</span></button>
+        <button class="nav-item" data-view="template" type="button"><span class="nav-icon">▤</span><span>CSV templates</span></button>
+      </nav>
+      <div class="sidebar-bottom">
+        <div class="side-note"><span class="dot"></span><span>Invoices, photos & exports are persisted locally in SQLite.</span></div>
+        <a class="text-button backup-link" href="/api/backup/db" download="mediflow_backup.db">↓ Download DB backup</a>
+        <div class="version">MediFlow · v0.2</div>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <button class="mobile-menu" id="mobileMenu" aria-label="Open navigation">☰</button>
+        <div class="breadcrumb">Purchase operations <span>/</span> <strong id="crumbCurrent">New scan</strong></div>
+        <div class="topbar-right">
+          <button class="button button-secondary button-sm" id="installPwaBtn" type="button" hidden>↓ Install app</button>
+          <button class="theme-toggle" data-theme-toggle type="button" aria-label="Toggle theme" title="Toggle theme"><span class="theme-ico">☾</span></button>
+          <div class="connection" id="aiStatus"><span class="status-dot"></span><span>Checking AI…</span></div>
+          <div class="avatar" id="userAvatar" title="Signed-in user">MF</div>
+          <button class="button button-secondary button-sm" id="logoutBtn" type="button">Sign out</button>
+        </div>
+      </header>
+
+      <!-- SCAN & MULTI-INVOICE REVIEW VIEW -->
+      <section class="view active" id="view-scan">
+        <div class="page-heading">
+          <div>
+            <div class="eyebrow">PAGE-AWARE MULTI-INVOICE PIPELINE</div>
+            <h1>Scan purchase bills</h1>
+            <p>Upload one or several invoices together. MediFlow separates suppliers automatically, tracks every page, checks financial math, and exports exact CSV templates.</p>
+          </div>
+          <div class="heading-pill"><span class="pill-dot"></span> Multi-invoice safe</div>
+        </div>
+
+        <div class="stepper">
+          <div class="step current" id="step1"><span>1</span><b>Upload pages</b></div>
+          <div class="step-line"></div>
+          <div class="step" id="step2"><span>2</span><b>Classify & group</b></div>
+          <div class="step-line"></div>
+          <div class="step" id="step3"><span>3</span><b>Review & approve</b></div>
+          <div class="step-line"></div>
+          <div class="step" id="step4"><span>4</span><b>Export CSV</b></div>
+        </div>
+
+        <div class="scan-layout" id="uploadLayout">
+          <div class="primary-column">
+            <div class="card upload-card">
+              <div class="card-title-row">
+                <div><h2>Invoice photographs</h2><p>Upload one multi-page bill or multiple supplier bills at once. Duplicate uploads are flagged automatically.</p></div>
+                <div class="upload-header-badges">
+                  <button class="camera-status-pill" id="cameraStatusPill" type="button" title="Check camera permission"><span class="cam-dot"></span><span id="cameraStatusText">Camera</span></button>
+                  <span class="counter" id="photoCounter">0 / 40 pages</span>
+                </div>
+              </div>
+              <div class="upload-zone" id="dropZone">
+                <div class="upload-icon">⌁</div>
+                <h3 id="uploadZoneTitle">Drop invoice images or choose a folder</h3>
+                <p id="uploadZoneDesc">Drag & drop invoice photos directly onto this box, choose multiple files, or pick an entire folder.</p>
+                <div class="upload-actions">
+                  <button class="button button-primary pwa-only-primary" id="cameraBtn" type="button"><span>▣</span> Take photo</button>
+                  <button class="button button-secondary desktop-primary" id="galleryBtn" type="button">＋ Choose files</button>
+                  <button class="button button-secondary desktop-only-btn" id="folderBtn" type="button">⊞ Choose folder</button>
+                </div>
+                <div class="file-hint">JPG, PNG or WEBP · Up to 12 MB per photo · Automatic EXIF, contrast & invoice separation</div>
+                <input type="file" id="cameraInput" accept="image/*" capture="environment" hidden>
+                <input type="file" id="galleryInput" accept="image/jpeg,image/png,image/webp" multiple hidden>
+                <input type="file" id="folderInput" webkitdirectory multiple accept="image/jpeg,image/png,image/webp" hidden>
+              </div>
+              <div class="photo-list" id="photoList" aria-live="polite"></div>
+              <div class="upload-footer">
+                <span class="muted small">Tip: keep pages flat and legible. Different suppliers will be separated automatically.</span>
+                <button class="text-button danger-text" id="clearPhotos" disabled>Clear photos</button>
+              </div>
+            </div>
+
+            <div class="action-row">
+              <div class="muted small" id="extractHint">Upload at least one photograph to begin.</div>
+              <div class="action-btn-group">
+                <button class="button button-secondary" id="uploadOnlyBtn" type="button" disabled>Group pages only</button>
+                <button class="button button-primary button-large" id="extractBtn" type="button" disabled><span>✦</span> Process & separate invoices <span>→</span></button>
+              </div>
+            </div>
+            <div class="notice notice-neutral" id="apiNotice" hidden>
+              <strong>AI service not connected.</strong> Set the API key for the selected provider in the backend <code>.env</code> file, then restart the server.
+            </div>
+          </div>
+
+          <aside class="right-column">
+            <div class="card side-card">
+              <div class="side-card-icon">✦</div>
+              <h3>Zero cross-invoice mixing</h3>
+              <ul class="check-list">
+                <li>Stage 1: Orientation & contrast enhancement</li>
+                <li>Stage 2: Header, table & footer classification</li>
+                <li>Stage 3: Supplier GSTIN & invoice grouping</li>
+                <li>Stage 4: Page-aware medicine extraction</li>
+                <li>Stage 5: Decimal math & duplicate checks</li>
+                <li>Approval required before CSV export</li>
+              </ul>
+            </div>
+            <div class="card side-card safety-card">
+              <div class="safety-title"><span>✓</span> Never invents or silently deletes</div>
+              <p>Suspected duplicate rows and different batches of the same medicine are both retained with warnings for human verification.</p>
+            </div>
+          </aside>
+        </div>
+
+        <!-- SESSION GROUPS DASHBOARD -->
+        <section class="session-dashboard" id="sessionDashboard" hidden>
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">DETECTED INVOICES</div>
+              <h2 id="sessionTitle">Scan session</h2>
+              <p id="sessionMeta"></p>
+            </div>
+            <div class="session-top-actions">
+              <button class="button button-secondary button-sm" id="reclassifySessionBtn" type="button">↻ Re-run grouping</button>
+              <button class="button button-secondary button-sm" id="newGroupBtn" type="button">＋ New group</button>
+              <button class="button button-primary button-sm" id="extractAllPendingBtn" type="button">✦ Extract pending batches</button>
+            </div>
+          </div>
+
+          <div class="kpi-strip" id="sessionKpis"></div>
+          <div class="groups-grid" id="groupsGrid"></div>
+        </section>
+
+        <!-- SELECTED INVOICE GROUP REVIEW -->
+        <section class="review-section" id="reviewSection" hidden>
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">INVOICE GROUP REVIEW</div>
+              <h2 id="reviewGroupTitle">Invoice details</h2>
+              <p id="reviewGroupMeta"></p>
+            </div>
+            <div class="review-badges">
+              <span class="tag" id="groupStatusTag">review</span>
+              <span class="tag tag-green" id="itemCountTag">0 items</span>
+              <span class="tag tag-amber" id="issueCountTag">0 issues</span>
+            </div>
+          </div>
+
+          <div class="card batch-strip" id="batchStrip" hidden></div>
+
+          <div class="review-split">
+            <!-- Left: Source photo viewer -->
+            <div class="card photo-viewer-card">
+              <div class="card-title-row">
+                <div><h3>Source photograph</h3><p id="viewerCaption">Select a page to inspect.</p></div>
+                <div class="viewer-toggle">
+                  <button class="button button-secondary button-sm active" id="viewOriginalBtn" type="button">Original</button>
+                  <button class="button button-secondary button-sm" id="viewEnhancedBtn" type="button">Enhanced</button>
+                </div>
+              </div>
+              <a id="fullPhoto" target="_blank" rel="noopener" class="page-chip-btn">Open full-size photo ↗</a>
+              <div class="viewer-stage">
+                <img id="viewerImage" alt="Selected invoice page">
+              </div>
+              <div class="viewer-thumbs" id="viewerThumbs"></div>
+              <div class="page-tools" id="pageTools" hidden>
+                <select id="movePageTarget" class="mapping-select"></select>
+                <button class="button button-secondary button-sm" id="movePageBtn" type="button">Move page</button>
+                <button class="button button-secondary button-sm" id="splitPageBtn" type="button">Split to new group</button>
+                <select id="pageRoleSelect" class="mapping-select">
+                  <option value="invoice_page">Invoice page</option>
+                  <option value="attachment">Attachment</option>
+                  <option value="non_invoice">Non-invoice</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- Right: Header + Validation -->
+            <div class="review-right-col">
+              <div class="card invoice-meta-card">
+                <div class="card-title-row">
+                  <div><h3>Invoice header</h3><p>Edit values and save to re-run validation.</p></div>
+                  <button class="button button-secondary button-sm" id="saveHeaderBtn" type="button">Save header</button>
+                </div>
+                <div class="form-grid" id="headerFields"></div>
+              </div>
+
+              <div class="card warning-card" id="warningsCard" hidden>
+                <div class="card-title-row"><h3>Validation & warnings</h3><span class="muted small">Acknowledge reviewed warnings</span></div>
+                <div id="warningList"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card items-card">
+            <div class="card-title-row items-heading">
+              <div><h3>Medicine items</h3><p>Every row tracks its exact source page, status, and batch.</p></div>
+              <button class="button button-secondary button-sm" id="addItemBtn" type="button">＋ Add item</button>
+            </div>
+            <div class="table-wrap">
+              <table class="review-table">
+                <thead>
+                  <tr><th>Page</th><th>Status</th><th>Medicine / code</th><th>Pack</th><th>Batch</th><th>Expiry</th><th>Printed qty</th><th>Paid</th><th>Bonus</th><th>MRP</th><th>PTR</th><th>Net amt</th><th></th></tr>
+                </thead>
+                <tbody id="itemRows"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="export-bar">
+            <div>
+              <strong id="exportReadyText">Review and approve before exporting</strong>
+              <p id="exportSubText">Exports are blocked until failed batches are retried, missing pages resolved, and the invoice approved.</p>
+            </div>
+            <div class="export-actions">
+              <select id="groupTemplateSelect" class="mapping-select export-tpl-select"></select>
+              <button class="button button-secondary" id="previewExportBtn" type="button">Preview CSV</button>
+              <button class="button button-secondary" id="approveGroupBtn" type="button">✓ Approve</button>
+              <button class="button button-primary button-large" id="exportBtn" type="button">Download CSV ↓</button>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <!-- HISTORY VIEW -->
+      <section class="view" id="view-history">
+        <div class="page-heading">
+          <div>
+            <div class="eyebrow">PERSISTED SESSIONS</div>
+            <h1>Scan history</h1>
+            <p>Resume unfinished scans, inspect past invoices, retry failed batches, or download previous exports.</p>
+          </div>
+          <a class="button button-secondary" href="/api/backup/db" download="mediflow_backup.db">↓ Backup database</a>
+        </div>
+        <div class="card history-card">
+          <div id="historyList" class="history-list"></div>
+        </div>
+      </section>
+
+      <!-- SUPPLIERS VIEW -->
+      <section class="view" id="view-suppliers">
+        <div class="page-heading">
+          <div>
+            <div class="eyebrow">SUPPLIER PROFILES</div>
+            <h1>Saved suppliers</h1>
+            <p>Bind a supplier's GSTIN to a default CSV template, date format, layout notes, and internal product-code map.</p>
+          </div>
+          <button class="button button-primary" id="newSupplierBtn" type="button">＋ Add supplier</button>
+        </div>
+        <div class="card suppliers-card">
+          <div id="suppliersList" class="suppliers-list"></div>
+        </div>
+      </section>
+
+      <!-- TEMPLATES VIEW -->
+      <section class="view" id="view-template">
+        <div class="page-heading">
+          <div>
+            <div class="eyebrow">MULTI-TEMPLATE ENGINE</div>
+            <h1>CSV & Excel templates</h1>
+            <p>Upload empty or populated <code>.csv</code> or <code>.xlsx</code> templates. Exact column names, order, fixed codes, leading zeros, and decimals are preserved.</p>
+          </div>
+        </div>
+        <div class="template-grid">
+          <div class="card">
+            <h2>Upload new template</h2>
+            <label class="template-upload" for="templateInput"><span class="upload-icon">＋</span><strong>Upload CSV or Excel (.xlsx)</strong><small>UTF-8 CSV or XLSX workbook</small></label>
+            <input type="file" id="templateInput" accept=".csv,.xlsx,text/csv" hidden>
+            <div class="saved-templates-list" id="savedTemplatesList"></div>
+          </div>
+          <div class="card">
+            <h2>Active template</h2>
+            <div class="active-template-name" id="templateDetailName">Select a template</div>
+            <div class="template-stats"><div><strong id="templateColumnCount">0</strong><span>Columns</span></div><div><strong id="templateMappedCount">0</strong><span>Mapped</span></div><div><strong id="templateUnmappedCount">0</strong><span>Unmapped</span></div></div>
+            <div class="header-chips" id="headerChips"></div>
+          </div>
+        </div>
+        <div class="card mapping-card">
+          <div class="card-title-row"><div><h2>Column mapping</h2><p>Map invoice fields to target columns, or enter fixed MediVision codes.</p></div><div class="action-btn-group"><button class="button button-secondary button-sm" id="autoMapBtn" type="button">Auto-map</button><button class="button button-secondary button-sm" id="setDefaultTplBtn" type="button">Set default</button><button class="button button-secondary button-sm danger-text" id="deleteTplBtn" type="button">Delete</button></div></div>
+          <div class="mapping-table-wrap"><table class="mapping-table"><thead><tr><th>CSV column</th><th>Fill from</th><th>Fixed value (optional)</th></tr></thead><tbody id="mappingRows"></tbody></table></div>
+          <div class="mapping-actions"><span class="muted small">Unmapped columns export blank. Never invent internal item codes.</span><button class="button button-primary" id="saveMappingBtn" type="button">Save template settings</button></div>
+        </div>
+      </section>
+
+      <footer class="app-footer"><span>MediFlow Purchase Scanner · v0.2</span><span>Accuracy first · Operator approval required before export.</span></footer>
+    </main>
+  </div>
+
+  <!-- MOBILE BOTTOM NAV -->
+  <nav class="mobile-bottom-nav" aria-label="Mobile navigation">
+    <button class="mobile-nav-item active" data-view="scan" type="button"><span class="mnav-icon">▧</span><span>Scanner</span></button>
+    <button class="mobile-nav-item mobile-nav-scan" id="mobileQuickScan" type="button"><span class="mnav-scan-btn">▣</span><span>Scan bill</span></button>
+    <button class="mobile-nav-item" data-view="history" type="button"><span class="mnav-icon">◷</span><span>History</span></button>
+  </nav>
+
+  <!-- CAMERA PERMISSION MODAL (PWA / mobile only) -->
+  <div class="modal-backdrop" id="cameraPermissionModal" hidden>
+    <div class="modal camera-perm-modal" role="dialog" aria-modal="true" aria-labelledby="cameraPermTitle">
+      <div class="perm-icon">▣</div>
+      <div class="eyebrow">CAMERA ACCESS</div>
+      <h2 id="cameraPermTitle">Allow camera to scan invoices</h2>
+      <p class="perm-desc">MediFlow uses your camera to capture multi-page purchase bills directly inside the app.</p>
+      <div class="perm-features">
+        <div><span>✓</span> Live viewfinder with invoice framing guides</div>
+        <div><span>✓</span> Multi-page capture without leaving the app</div>
+        <div><span>✓</span> Switch to gallery/upload anytime</div>
+      </div>
+      <div class="perm-error" id="cameraPermError" role="alert" hidden></div>
+      <div class="perm-actions">
+        <button class="button button-primary button-large" id="enableCameraBtn" type="button">Enable camera</button>
+        <button class="button button-secondary" id="skipCameraBtn" type="button">Use gallery / upload instead</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- LIVE VIEWFINDER MODAL -->
+  <div class="modal-backdrop camera-backdrop" id="cameraModal" hidden>
+    <div class="camera-modal" role="dialog" aria-modal="true" aria-labelledby="cameraModalTitle">
+      <div class="camera-topbar">
+        <div><span class="camera-title" id="cameraModalTitle">Scan invoice page</span><span class="camera-page-badge" id="cameraPageBadge">0 / 40</span></div>
+        <div class="camera-topbar-actions">
+          <button class="cam-ctrl-btn" id="flipCameraBtn" type="button" aria-label="Switch camera">↻</button>
+          <button class="cam-ctrl-btn" id="closeCameraModal" type="button" aria-label="Close camera">×</button>
+        </div>
+      </div>
+      <div class="camera-stage">
+        <video id="cameraVideo" playsinline autoplay muted></video>
+        <div class="viewfinder-guide" aria-hidden="true">
+          <span class="vf-corner tl"></span><span class="vf-corner tr"></span><span class="vf-corner bl"></span><span class="vf-corner br"></span>
+          <span class="vf-hint">Align invoice page inside frame</span>
+        </div>
+        <div class="camera-flash" id="cameraFlash" aria-hidden="true"></div>
+      </div>
+      <div class="camera-bottombar">
+        <button class="button button-secondary cam-side-btn" id="cameraGalleryFallback" type="button">Gallery</button>
+        <button class="shutter-btn" id="capturePhotoBtn" type="button" aria-label="Capture photo"></button>
+        <button class="button button-primary cam-side-btn" id="cameraDoneBtn" type="button">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- EDIT ITEM MODAL -->
+  <div class="modal-backdrop" id="itemModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="itemModalTitle">
+      <div class="modal-header"><div><div class="eyebrow">MEDICINE RECORD</div><h2 id="itemModalTitle">Edit medicine item</h2></div><button class="icon-button" id="closeItemModal" aria-label="Close">×</button></div>
+      <a id="editItemPhoto" target="_blank" rel="noopener" class="page-chip-btn" hidden>Open source photo ↗</a>
+      <div class="modal-grid" id="itemModalFields"></div>
+      <div class="modal-footer"><button class="button button-secondary" id="cancelItemEdit">Cancel</button><button class="button button-primary" id="saveItemEdit">Save changes</button></div>
+    </div>
+  </div>
+
+  <!-- EXPORT PREVIEW MODAL -->
+  <div class="modal-backdrop" id="previewModal" hidden>
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="previewModalTitle">
+      <div class="modal-header"><div><div class="eyebrow">CSV PREVIEW</div><h2 id="previewModalTitle">Output preview</h2></div><button class="icon-button" id="closePreviewModal" aria-label="Close">×</button></div>
+      <div class="table-wrap" id="previewTableWrap"></div>
+      <div class="modal-footer"><button class="button button-secondary" id="closePreviewBtn">Close</button></div>
+    </div>
+  </div>
+
+  <!-- SUPPLIER MODAL -->
+  <div class="modal-backdrop" id="supplierModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="supplierModalTitle">
+      <div class="modal-header"><div><div class="eyebrow">SUPPLIER PROFILE</div><h2 id="supplierModalTitle">Add supplier</h2></div><button class="icon-button" id="closeSupplierModal" aria-label="Close">×</button></div>
+      <div class="modal-grid supplier-form-grid">
+        <div class="field"><label>Supplier name</label><input id="supName" placeholder="e.g. Mankind Pharma Ltd."></div>
+        <div class="field"><label>GSTIN</label><input id="supGstin" placeholder="15-char GSTIN"></div>
+        <div class="field"><label>Default date format</label><input id="supDateFmt" placeholder="DD/MM/YYYY"></div>
+        <div class="field"><label>Default template</label><select id="supTemplate"></select></div>
+        <div class="field full-span"><label>Layout / extraction notes</label><input id="supNotes" placeholder="Notes about table layout, schemes, etc."></div>
+        <div class="field full-span"><label>Product code map (JSON: {"medicine name": "INTERNAL_CODE"})</label><textarea id="supCodeMap" rows="4" placeholder='{}'></textarea></div>
+      </div>
+      <div class="modal-footer"><button class="button button-secondary" id="cancelSupplierBtn">Cancel</button><button class="button button-primary" id="saveSupplierBtn">Save supplier</button></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

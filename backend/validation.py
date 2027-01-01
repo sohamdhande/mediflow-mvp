@@ -1,0 +1,467 @@
+from __future__ import annotations
+
+import re
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from backend.dedup import flag_duplicate_items
+from backend.grouping import detect_missing_pages, norm_gstin, norm_invoice_no
+
+GSTIN_RE = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
+MONEY_TOLERANCE = Decimal("0.02")
+HEADER_AMOUNTS = ("taxable_total", "cgst_total", "sgst_total", "igst_total", "round_off", "invoice_total")
+ROW_AMOUNTS = (
+    "invoice_quantity", "paid_quantity", "bonus_quantity", "purchase_rate", "billing_rate",
+    "ptr", "pts", "mrp", "discount_percent", "discount_amount", "taxable_value",
+    "cgst_rate", "cgst_amount", "sgst_rate", "sgst_amount", "igst_rate", "igst_amount", "net_amount",
+)
+MONTH_YEAR = re.compile(
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[ ./-]?(?:20)?[0-9]{2}", re.I
+)
+NUMBER = re.compile(
+    r"₹?\s*[+-]?(?:(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})+,[0-9]{3})"
+    r"(?:\.[0-9]*)?|\.[0-9]+)\s*%?"
+)
+
+
+def to_decimal(value: Any) -> Decimal | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not NUMBER.fullmatch(text):
+        return None
+    cleaned = text.replace(",", "").replace("₹", "").replace("%", "").strip()
+    try:
+        d = Decimal(cleaned)
+        return d if d.is_finite() and -30 <= d.adjusted() <= 30 else None
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _issue(
+    *,
+    code: str,
+    severity: str,
+    category: str,
+    message: str,
+    item_id: str | None = None,
+    field: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "code": code,
+        "severity": severity,
+        "category": category,
+        "field": field,
+        "item_id": item_id,
+        "message": message,
+    }
+
+
+def _invalid_numbers(record, fields, label, item_id=None):
+    for field in fields:
+        value = record.get(field)
+        if value is None or not str(value).strip():
+            continue
+        number = to_decimal(value)
+        percent = field in ("cgst_rate", "sgst_rate", "igst_rate", "discount_percent")
+        if number is None or ("%" in str(value) and not percent) or (percent and not 0 <= number <= 100):
+            yield _issue(code="INVALID_NUMBER", severity="error", category="financial",
+                         item_id=item_id, field=field,
+                         message=f"{label} has an invalid {field.replace('_', ' ')} ({value}). Check the printed digits.")
+
+
+def validate_group(
+    *,
+    group: dict[str, Any],
+    header: dict[str, Any],
+    pages: list[dict[str, Any]],
+    batches: list[dict[str, Any]],
+    items: list[dict[str, Any]],
+    existing_invoice_match: str | None = None,
+    export_mapping: dict[str, str] | None = None,
+) -> tuple[str, list[dict[str, Any]], list[int]]:
+    """
+    Deterministic validation engine using Python Decimal for all financial math.
+    Never modifies printed amounts or silently deletes duplicate items.
+
+    Returns (status, issues, missing_pages).
+    status is one of: 'verified', 'review', 'error', 'pending'.
+    """
+    issues: list[dict[str, Any]] = []
+
+    if group.get("is_non_invoice"):
+        return "verified", issues, []
+
+    # --- Batch / completeness checks ---
+    failed_batches = [b for b in batches if b.get("status") == "failed"]
+    pending_batches = [b for b in batches if b.get("status") in ("pending", "running")]
+    if failed_batches:
+        for b in failed_batches:
+            issues.append(
+                _issue(
+                    code="BATCH_FAILED",
+                    severity="error",
+                    category="completeness",
+                    message=f"Extraction batch #{b['batch_index'] + 1} (pages {b.get('page_numbers')}) failed: {b.get('error_message') or 'unknown error'}. Retry this batch before exporting.",
+                )
+            )
+    if pending_batches and not failed_batches:
+        issues.append(
+            _issue(
+                code="BATCH_PENDING",
+                severity="review",
+                category="completeness",
+                message=f"{len(pending_batches)} extraction batch(es) have not completed yet.",
+            )
+        )
+
+    missing_pages = detect_missing_pages(pages, group.get("expected_total_pages"))
+    if missing_pages:
+        issues.append(
+            _issue(
+                code="MISSING_PAGES",
+                severity="error",
+                category="completeness",
+                message=f"Missing invoice page(s): {', '.join(str(p) for p in missing_pages)}. Invoice appears incomplete — confirm or upload missing pages before exporting.",
+            )
+        )
+
+    dup_uploads = [p for p in pages if p.get("is_duplicate_of")]
+    for p in dup_uploads:
+        issues.append(
+            _issue(
+                code="DUPLICATE_UPLOAD",
+                severity="review",
+                category="duplicate",
+                message=f"Uploaded photo '{p.get('original_filename')}' is byte-identical to another uploaded photo. Verify it was not uploaded twice.",
+            )
+        )
+
+    rows_by_photo: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        if item.get("source_photo_id"):
+            rows_by_photo.setdefault(item["source_photo_id"], []).append(item)
+    for page in pages:
+        identity = page.get("identity") or {}
+        if page.get("role") != "invoice_page" or page.get("is_duplicate_of"):
+            continue
+        page_rows = rows_by_photo.get(page["id"], [])
+        expected = identity.get("printed_row_count")
+        if not pending_batches and not failed_batches:
+            found = len(page_rows)
+            if expected is not None and found != expected:
+                issues.append(_issue(code="ROW_COUNT_MISMATCH", severity="review", category="completeness",
+                                     message=f"Page {page.get('page_order')} has {found} rows but the initial count was {expected}. Check the printed serials."))
+            numbers = [row["row_number"] for row in page_rows if row.get("row_number") is not None]
+            if any(b != a + 1 for a, b in zip(numbers, numbers[1:])):
+                issues.append(_issue(code="ROW_SEQUENCE", severity="review", category="completeness",
+                                     message=f"Page {page.get('page_order')} has a gap, repeat or change of order in the serial numbers. Check rows {', '.join(map(str, numbers))}."))
+        for warning in identity.get("warnings") or []:
+            issues.append(_issue(code="PAGE_WARNING", severity="review", category="invoice",
+                                 message=f"Page {page.get('page_order')}: {warning}"))
+        if (not failed_batches and not pending_batches and identity.get("has_medicine_rows")
+                and not page_rows and not expected):
+            issues.append(_issue(code="PAGE_WITHOUT_ROWS", severity="review", category="completeness",
+                                 message=f"Page {page.get('page_order')} appeared to contain medicine rows but none were extracted."))
+
+    issues.extend(_invalid_numbers(header, HEADER_AMOUNTS, "Invoice"))
+    if items and not pending_batches and not failed_batches and to_decimal(header.get("invoice_total")) is None:
+        issues.append(_issue(code="MISSING_INVOICE_TOTAL", severity="review", category="financial",
+                             field="invoice_total", message="No readable invoice total. Verify the final page and totals."))
+
+    # --- Invoice identity checks ---
+    if not (header.get("supplier_name") or "").strip():
+        issues.append(_issue(code="MISSING_SUPPLIER", severity="error", category="invoice", field="supplier_name", message="Supplier name is missing."))
+
+    sup_gstin = norm_gstin(header.get("supplier_gstin"))
+    if not sup_gstin:
+        issues.append(_issue(code="MISSING_SUPPLIER_GSTIN", severity="review", category="invoice", field="supplier_gstin", message="Supplier GSTIN was not detected."))
+    elif not GSTIN_RE.match(sup_gstin):
+        issues.append(_issue(code="INVALID_SUPPLIER_GSTIN", severity="review", category="invoice", field="supplier_gstin", message=f"Supplier GSTIN '{header.get('supplier_gstin')}' does not match the 15-character Indian GSTIN format."))
+
+    inv_no = norm_invoice_no(header.get("invoice_number"))
+    if not inv_no:
+        issues.append(_issue(code="MISSING_INVOICE_NUMBER", severity="error", category="invoice", field="invoice_number", message="Invoice number is missing. Confirm invoice identity before exporting."))
+
+    if not (header.get("invoice_date") or "").strip():
+        issues.append(_issue(code="MISSING_INVOICE_DATE", severity="review", category="invoice", field="invoice_date", message="Invoice date is missing."))
+
+    if not (header.get("buyer_name") or "").strip():
+        issues.append(_issue(code="MISSING_BUYER", severity="review", category="invoice", field="buyer_name", message="Buyer / customer name is missing."))
+
+    if existing_invoice_match:
+        issues.append(
+            _issue(
+                code="DUPLICATE_INVOICE_IN_HISTORY",
+                severity="error",
+                category="duplicate",
+                field="invoice_number",
+                message=f"An invoice with the same supplier GSTIN and invoice number already exists in history (group {existing_invoice_match}). Verify to avoid duplicate posting.",
+            )
+        )
+
+    grouping_conf = group.get("grouping_confidence")
+    if grouping_conf is not None and float(grouping_conf) < 0.75:
+        issues.append(
+            _issue(
+                code="UNCERTAIN_GROUPING",
+                severity="review",
+                category="invoice",
+                message=group.get("grouping_reason") or "Invoice page grouping confidence is low; confirm all pages belong to this invoice.",
+            )
+        )
+
+    # --- Duplicate row flagging (never deletes!) ---
+    dup_pairs = flag_duplicate_items(items)
+    item_by_id = {it["id"]: it for it in items}
+    for dup_id, orig_id in dup_pairs:
+        dup_item = item_by_id[dup_id]
+        orig_item = item_by_id.get(orig_id, {})
+        issues.append(
+            _issue(
+                code="POSSIBLE_DUPLICATE_ROW",
+                severity="review",
+                category="duplicate",
+                item_id=dup_id,
+                message=(
+                    f"Possible repeated row: '{dup_item.get('item_name') or 'unnamed'}' "
+                    f"(batch {dup_item.get('batch_number') or '—'}, page {dup_item.get('source_page') or '?'}) "
+                    f"matches an earlier row (page {orig_item.get('source_page') or '?'}). Both rows were retained."
+                ),
+            )
+        )
+
+    # --- Medicine item checks + Decimal financial reconciliation ---
+    if not items and not pending_batches and not failed_batches:
+        issues.append(
+            _issue(
+                code="NO_MEDICINE_ITEMS",
+                severity="error",
+                category="medicine",
+                message="No medicine rows were extracted for this invoice.",
+            )
+        )
+
+    sum_net = Decimal("0")
+    sum_net_count = 0
+    sum_taxable = Decimal("0")
+    sum_cgst = Decimal("0")
+    sum_sgst = Decimal("0")
+    sum_igst = Decimal("0")
+
+    for idx, item in enumerate(items, start=1):
+        label = item.get("item_name") or f"Row {idx}"
+        item_issues: list[dict[str, Any]] = []
+        conf = item.get("confidence") or {}
+
+        for req_field, readable in (
+            ("item_name", "medicine name"),
+            ("batch_number", "batch number"),
+            ("expiry_date", "expiry date"),
+        ):
+            if not (item.get(req_field) or "").strip():
+                item_issues.append(
+                    _issue(
+                        code=f"MISSING_{req_field.upper()}",
+                        severity="review",
+                        category="medicine",
+                        item_id=item["id"],
+                        field=req_field,
+                        message=f"{label}: {readable} is missing.",
+                    )
+                )
+
+        missing_export_qty = False
+        for column, source in (export_mapping or {}).items():
+            if source not in ("item.paid_quantity", "item.invoice_quantity"):
+                continue
+            field = source.split(".")[1]
+            if not str(item.get(field) or "").strip():
+                missing_export_qty = True
+                item_issues.append(_issue(
+                    code="EMPTY_EXPORT_QUANTITY", severity="error", category="quantity",
+                    item_id=item["id"], field=field,
+                    message=f"{label} would export a blank {column}. Verify the {field.replace('_', ' ')} or change the template mapping.",
+                ))
+
+        if not missing_export_qty and not (item.get("paid_quantity") or item.get("invoice_quantity") or "").strip():
+            item_issues.append(
+                _issue(
+                    code="MISSING_QUANTITY",
+                    severity="review",
+                    category="quantity",
+                    item_id=item["id"],
+                    field="paid_quantity",
+                    message=f"{label}: quantity is missing.",
+                )
+            )
+
+        item_issues.extend(_invalid_numbers(item, ROW_AMOUNTS, label, item["id"]))
+        batch = (item.get("batch_number") or "").strip()
+        expiry = (item.get("expiry_date") or "").strip()
+        if batch and (MONTH_YEAR.fullmatch(batch) or batch.casefold() == expiry.casefold()):
+            item_issues.append(_issue(code="BATCH_LOOKS_LIKE_DATE", severity="review", category="medicine",
+                                      field="batch_number", item_id=item["id"],
+                                      message=f"{label} has a date-like batch ({batch}). Verify the batch and expiry columns."))
+        if expiry and not re.search(r"[0-9]{2}", expiry):
+            item_issues.append(_issue(code="UNREADABLE_EXPIRY", severity="review", category="medicine",
+                                      field="expiry_date", item_id=item["id"],
+                                      message=f"{label} has an unreadable expiry ({expiry}). Check the printed date."))
+
+        # Quantity reconciliation when all three are present.
+        inv_qty = to_decimal(item.get("invoice_quantity"))
+        paid_qty = to_decimal(item.get("paid_quantity"))
+        bonus_qty = to_decimal(item.get("bonus_quantity"))
+        if inv_qty is not None and paid_qty is not None and bonus_qty is not None:
+            if abs((paid_qty + bonus_qty) - inv_qty) > Decimal("0.001"):
+                item_issues.append(
+                    _issue(
+                        code="QUANTITY_MISMATCH",
+                        severity="review",
+                        category="quantity",
+                        item_id=item["id"],
+                        field="invoice_quantity",
+                        message=f"{label}: paid ({paid_qty}) + bonus ({bonus_qty}) != printed invoice qty ({inv_qty}).",
+                    )
+                )
+
+        # Low-confidence field checks.
+        low_fields = [k for k, v in conf.items() if isinstance(v, (int, float)) and v < 0.75]
+        if low_fields:
+            item_issues.append(
+                _issue(
+                    code="LOW_CONFIDENCE",
+                    severity="review",
+                    category="medicine",
+                    item_id=item["id"],
+                    message=f"{label}: low extraction confidence on {', '.join(low_fields)}.",
+                )
+            )
+
+        # Model-emitted warnings.
+        for w in item.get("warnings") or []:
+            if isinstance(w, str) and w.strip():
+                item_issues.append(
+                    _issue(
+                        code="EXTRACTION_WARNING",
+                        severity="review",
+                        category="medicine",
+                        item_id=item["id"],
+                        message=f"{label}: {w.strip()}",
+                    )
+                )
+
+        # Decimal financial checks (per item).
+        taxable = to_decimal(item.get("taxable_value"))
+        cgst_amt = to_decimal(item.get("cgst_amount")) or Decimal("0")
+        sgst_amt = to_decimal(item.get("sgst_amount")) or Decimal("0")
+        igst_amt = to_decimal(item.get("igst_amount")) or Decimal("0")
+        net_amt = to_decimal(item.get("net_amount"))
+
+        # Many Indian pharma invoices calculate GST on net_amount (post-discount, pre-GST)
+        # while an extraction may capture gross pre-discount value in taxable_value.
+        tax_base = taxable
+        if taxable is not None and net_amt is not None and abs(taxable - net_amt) > MONEY_TOLERANCE:
+            sample_matches_net = any(
+                (r := to_decimal(item.get(f"{t}_rate"))) is not None
+                and (a := to_decimal(item.get(f"{t}_amount"))) is not None
+                and abs((net_amt * r / 100) - a) <= MONEY_TOLERANCE
+                and abs((taxable * r / 100) - a) > MONEY_TOLERANCE
+                for t in ("cgst", "sgst", "igst")
+            )
+            if sample_matches_net:
+                tax_base = net_amt
+
+        if tax_base is not None:
+            for tax in ("cgst", "sgst", "igst"):
+                rate = to_decimal(item.get(f"{tax}_rate"))
+                amount = to_decimal(item.get(f"{tax}_amount"))
+                if rate is None or amount is None:
+                    continue
+                expected = tax_base * rate / 100
+                if abs(expected - amount) > MONEY_TOLERANCE:
+                    item_issues.append(_issue(
+                        code="TAX_RATE_MISMATCH", severity="review", category="financial",
+                        field=f"{tax}_amount", item_id=item["id"],
+                        message=f"{label} shows {tax.upper()} of {amount} but {rate}% of {tax_base} is {expected:.2f}.",
+                    ))
+
+        if net_amt is not None:
+            sum_net += net_amt
+            sum_net_count += 1
+        if taxable is not None:
+            sum_taxable += taxable
+        sum_cgst += cgst_amt
+        sum_sgst += sgst_amt
+        sum_igst += igst_amt
+
+        if tax_base is not None and net_amt is not None and any(
+            to_decimal(item.get(field)) is not None for field in ("cgst_amount", "sgst_amount", "igst_amount")
+        ):
+            expected_net = tax_base + cgst_amt + sgst_amt + igst_amt
+            # Some Indian pharma invoices (e.g. Mankind) print pre-tax taxable value in the "Net Amount" column.
+            matches_post_tax = abs(expected_net - net_amt) <= MONEY_TOLERANCE
+            matches_pre_tax = abs(tax_base - net_amt) <= MONEY_TOLERANCE
+            if not matches_post_tax and not matches_pre_tax:
+                item_issues.append(
+                    _issue(
+                        code="ITEM_TAX_SUM_MISMATCH",
+                        severity="review",
+                        category="financial",
+                        item_id=item["id"],
+                        field="net_amount",
+                        message=f"{label}: taxable ({tax_base}) + GST ({cgst_amt + sgst_amt + igst_amt}) = {expected_net:.2f}, printed net is {net_amt:.2f}.",
+                    )
+                )
+
+        # Set row status.
+        if any(i["severity"] == "error" for i in item_issues):
+            item["row_status"] = "error"
+        elif item_issues or item.get("is_duplicate_flag"):
+            item["row_status"] = "review"
+        else:
+            item["row_status"] = "verified"
+
+        issues.extend(item_issues)
+
+    # --- Header totals reconciliation ---
+    for field, total in (("taxable", sum_taxable), ("cgst", sum_cgst), ("sgst", sum_sgst), ("igst", sum_igst)):
+        key = f"{field}_total"
+        amount = to_decimal(header.get(key))
+        item_key = "taxable_value" if field == "taxable" else f"{field}_amount"
+        if amount is not None and items and all(to_decimal(row.get(item_key)) is not None for row in items):
+            if abs(amount - total) > MONEY_TOLERANCE:
+                issues.append(_issue(code=f"{field.upper()}_TOTAL_MISMATCH", severity="review",
+                                     category="financial", field=key,
+                                     message=f"{field.upper()} rows add up to {total:.2f}, printed total is {amount:.2f}."))
+    inv_total = to_decimal(header.get("invoice_total"))
+    round_off = to_decimal(header.get("round_off")) or Decimal("0")
+    if inv_total is not None and items and sum_net_count != len(items):
+        issues.append(_issue(code="INCOMPLETE_NET_TOTAL", severity="review", category="financial",
+                             field="invoice_total",
+                             message=f"Only {sum_net_count} of {len(items)} rows have readable net amounts. Check totals manually."))
+    if inv_total is not None and sum_net_count == len(items) and sum_net_count > 0:
+        expected_total = sum_net + round_off
+        tolerance = MONEY_TOLERANCE if header.get("round_off") else Decimal("0.50")
+        if abs(expected_total - inv_total) > tolerance:
+            issues.append(
+                _issue(
+                    code="INVOICE_TOTAL_MISMATCH",
+                    severity="review",
+                    category="financial",
+                    field="invoice_total",
+                    message=f"Sum of item net amounts ({sum_net:.2f}) + round off ({round_off:.2f}) = {expected_total:.2f}, printed invoice total is {inv_total:.2f}. Check supplier discount/TDS/freight conventions.",
+                )
+            )
+
+    if pending_batches and not failed_batches:
+        status = "pending"
+    elif any(i["severity"] == "error" for i in issues):
+        status = "error"
+    elif issues:
+        status = "review"
+    else:
+        status = "verified"
+
+    return status, issues, missing_pages
+

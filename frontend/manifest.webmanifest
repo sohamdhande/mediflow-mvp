@@ -1,0 +1,13 @@
+{
+  "name": "MediFlow Purchase Scanner",
+  "short_name": "MediFlow",
+  "description": "AI-assisted pharmaceutical purchase invoice scanning and CSV export.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f7f9f8",
+  "theme_color": "#10251f",
+  "icons": [
+    {"src": "/static/icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}
+  ]
+}
