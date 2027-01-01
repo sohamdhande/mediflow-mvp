@@ -1,0 +1,97 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+function ui() {
+  const html = fs.readFileSync('frontend/index.html','utf8');
+  const elements = {};
+  for (const [,id] of html.matchAll(/\bid="([^"]+)"/g)) {
+    assert.ok(!elements[id], 'Duplicate ID ' + id);
+    elements[id] = {
+      classList:{toggle(){},add(){},remove(){}}, style:{}, handlers:{}, scrollIntoView(){},
+      addEventListener(key,cb){ this.handlers[key] = cb; },
+    };
+  }
+  const context = vm.createContext({
+    document:{getElementById:id=>elements[id], addEventListener(){}, querySelectorAll:()=>[]},
+    window:{addEventListener(){}, setTimeout(){}, clearTimeout(){}}, console, AbortController, URL,
+    setTimeout:cb=>queueMicrotask(cb),
+  });
+  const run = source => vm.runInContext(source,context);
+  run(fs.readFileSync('frontend/app.js','utf8'));
+  run('wireEvents()');
+  return {run,elements};
+}
+
+test('the selected invoice owns the evidence even when responses arrive out of order', async () => {
+  const {run,elements} = ui();
+  await run(`(async()=>{
+    const requests = {};
+    apiFetch = url => new Promise(resolve=>requests[url]=resolve);
+    state.selectedGroupId='A';
+    const a=loadGroupEvidence('A');
+    state.selectedGroupId='B';
+    const b=loadGroupEvidence('B');
+    const record = value=>({evidence:[{field_name:'invoice_number',raw_value:value,status:'review'}]});
+    requests['/api/groups/B/evidence'](record('B0002')); await b;
+    requests['/api/groups/A/evidence'](record('A0001')); await a;
+  })()`);
+  assert.match(elements.evidenceList.innerHTML,/B0002/);
+  assert.doesNotMatch(elements.evidenceList.innerHTML,/A0001/);
+});
+
+test('runtime failure after transfer offers startup retry and releases controls', async () => {
+  const {run,elements} = ui();
+  run(`paddleMod = {
+    installOcrEngine:async ({onProgress})=>{
+      onProgress({phase:'initializing',percent:100,detail:'OpenCV'});
+      throw new Error('runtime failure');
+    },
+    getOcrEngineStatus:async()=>({installed:true,state:'init_failed',manifest:{}})
+  }`);
+  await elements.ocrDownloadBtn.handlers.click();
+  assert.equal(elements.ocrEngineBadge.textContent,'Initialization failed');
+  assert.match(elements.toast.textContent,/Starting OCR failed.*runtime failure/);
+  assert.equal(elements.ocrRetryInitBtn.hidden,false);
+  assert.equal(elements.ocrProgressWrap.hidden,true);
+  assert.equal(run('ocrInstalling'),false);
+});
+
+test('health, queue locking, header drafts and history paging', async () => {
+  const {run,elements} = ui();
+  await run("apiFetch=async()=>({ai_provider:'gemini',ai_configured:true});checkHealth()");
+  assert.match(elements.aiStatus.innerHTML,/Gemini/);
+  run("state.photos=[{url:'blob:test',file:{name:'1.jpg'}}]; lockQueue(true)");
+  elements.clearPhotos.handlers.click();
+  assert.equal(run('state.photos.length'),1);
+  assert.equal(elements.photoList.inert,true);
+  run(`lockQueue(false);apiFetch=async()=>({evidence:[]});
+    openSession({id:'scan',groups:[{id:'A',header:{invoice_number:'old'},items:[],status:'review'}]})`);
+  elements.headerFields.handlers.input({target:{dataset:{headerField:'invoice_number'},value:'draft'}});
+  run('renderSelectedGroup()');
+  assert.match(elements.headerFields.innerHTML,/value="draft"/);
+  assert.ok(elements.previewExportBtn.disabled);
+  elements.discardHeader.handlers.click();
+  assert.match(elements.headerFields.innerHTML,/value="old"/);
+  await run("apiFetch=async url=>({sessions:[{id:'A',created_by:'<name>'}],has_more:false}); loadHistory(50)");
+  assert.equal(elements.historyRange.textContent,'Scans 51–51');
+  assert.match(elements.historyList.innerHTML,/&lt;name&gt;/);
+  assert.equal(elements.nextHistory.hidden,true);
+});
+
+test('a saved scan is followed to completion without resubmitting photos', async () => {
+  const {run,elements} = ui();
+  await run(`let calls=[],polls=0;
+    state.session = {id:'s',groups:[]};
+    apiFetch=async (url, options)=>{
+      calls.push(url);
+      if (url.endsWith('/progress')) return {status:++polls===1?'running':'done'};
+      return {id:'s',status:'completed',groups:[]};
+    };
+    processSavedScan('s')`);
+  assert.equal(run('polls'),2);
+  assert.equal(run("calls.filter(url=>url.includes('/process?')).length"),1);
+  assert.equal(run('state.processing'),null);
+  assert.match(elements.scanReport.textContent,/Processing complete/);
+});

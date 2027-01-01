@@ -3,6 +3,13 @@ services:
     build: .
     ports:
       - "8000:8000"
-    env_file:
-      - .env
+    volumes:
+      - ./data:/app/data
+      # Let python-dotenv read hashes verbatim without Compose interpolation.
+      - type: bind
+        source: ./.env
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false
     restart: unless-stopped

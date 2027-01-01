@@ -457,3 +457,35 @@ body,.main-area,.topbar,.card,.upload-zone,.field input,.field select,.button,.m
 .ocr-meta-k{display:block;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.4px}
 .ocr-meta-v{display:block;font-size:11px;font-weight:600;color:var(--ink);word-break:break-word}
 .ocr-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+/* Scan progress, review and export controls */
+.ocr-engine-card,.ocr-engine-head>div,.ocr-progress-wrap,.review-right-col,.photo-viewer-card {min-width:0}
+.ocr-engine-card,.issue-msg,.archive-links,.evidence-value,.evidence-meta,#scanReport {overflow-wrap:anywhere}
+.ocr-engine-head,.export-actions,.history-controls,.archive-links,.session-top-actions {flex-wrap:wrap}
+.history-controls,.archive-links {display:flex;gap:10px;align-items:center;font-size:12px;margin:12px 0}
+.history-controls {justify-content:center}
+.archive-links a {color:inherit;text-decoration:underline}
+.archive-links:empty {display:none}
+.export-actions {min-width:0;max-width:100%;justify-content:flex-end}
+.export-tpl-select {max-width:100%;min-width:0}
+#previewTableWrap {max-height:62vh;overflow:auto}
+#extractHint,#scanReport {line-height:1.5}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible {outline:3px solid #37b889;outline-offset:2px}
+@media(max-width:600px){
+  .groups-grid,.review-split {grid-template-columns:minmax(0,1fr)}
+  .export-actions {display:grid;grid-template-columns:1fr 1fr}
+  .export-actions select,.export-actions #exportBtn {grid-column:1/-1;width:100%;max-width:100%}
+  .ocr-actions button,.history-controls button,.evidence-actions button {min-height:40px}
+  .section-heading,.evidence-top,.evidence-actions,.issue-row,.card-title-row {flex-wrap:wrap}
+  .toast {bottom:calc(78px + env(safe-area-inset-bottom))}
+}
+
+.ocr-progress-wrap.starting .ocr-progress-fill {width:40%!important;animation:ocr-startup 1.5s ease-in-out infinite alternate}
+@keyframes ocr-startup {from{transform:translateX(0)}to{transform:translateX(150%)}}
+@media(prefers-reduced-motion:reduce){
+  .ocr-progress-wrap.starting .ocr-progress-fill {animation:none}
+}
+.evidence-actions {flex-wrap:wrap}
+.evidence-actions button {white-space:normal;overflow-wrap:anywhere}
+#previewNote:empty {display:none}
+#ocrCoverage {line-height:1.5;padding-block:6px}

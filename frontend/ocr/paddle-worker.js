@@ -28,6 +28,20 @@ async function disposeInstance() {
   revokeUrls();
 }
 
+// PaddleOCR.js 0.4.2 uses document for bitmap inputs. Its Mat input
+// path clones the source, so we retain and release our own Mat here.
+async function predict(canvas, params = {}) {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const mat = ocrInstance.cv.matFromImageData(image);
+  try {
+    const results = await ocrInstance.predict(mat, params);
+    return Array.isArray(results) ? results[0] : results;
+  } finally {
+    mat.delete();
+  }
+}
+
 function reportStage(id, stage, detail) {
   self.postMessage({ id, stage, detail });
 }
@@ -73,9 +87,20 @@ self.addEventListener('message', async (event) => {
         },
       });
 
-      reportStage(id, 'initializing', 'Finalizing OCR runtime…');
-      const summary = ocrInstance.getInitializationSummary?.() || null;
-      self.postMessage({ id, ok: true, result: { initialized: true, summary } });
+      revokeUrls();
+      reportStage(id, 'initializing', 'Testing local text recognition…');
+      const sample = new OffscreenCanvas(640, 128);
+      const ctx = sample.getContext('2d');
+      ctx.fillStyle = 'white';
+      ctx.fillRect(0, 0, sample.width, sample.height);
+      ctx.fillStyle = 'black';
+      ctx.font = 'bold 54px sans-serif';
+      ctx.fillText('INVOICE 12345', 30, 84);
+      const test = await predict(sample, { textDetLimitSideLen: 640 });
+      if (!test?.items?.some(item => item.text?.trim())) {
+        throw new Error('Local test image returned no text. Retry initialization or use server OCR.');
+      }
+      self.postMessage({ id, ok: true, result: { initialized: true } });
       return;
     }
 
@@ -84,12 +109,16 @@ self.addEventListener('message', async (event) => {
         throw new Error('PaddleOCR worker is not initialized.');
       }
       const { imageBitmap, params } = payload;
-      const results = await ocrInstance.predict(imageBitmap, params || {});
-      if (imageBitmap && typeof imageBitmap.close === 'function') {
+      try {
+        const canvas = new OffscreenCanvas(imageBitmap.width, imageBitmap.height);
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.fillStyle = 'white';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(imageBitmap, 0, 0);
+        self.postMessage({ id, ok: true, result: await predict(canvas, params) });
+      } finally {
         imageBitmap.close();
       }
-      const first = Array.isArray(results) ? results[0] : results;
-      self.postMessage({ id, ok: true, result: first });
       return;
     }
 

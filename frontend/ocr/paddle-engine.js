@@ -89,11 +89,12 @@ export function normalizePaddleResult({
     const rawPoly = Array.isArray(item.poly) ? item.poly : [];
     const bbox = polygonToBBox(rawPoly, fromSize.width, fromSize.height);
     const origBBox = scaleBBox(bbox, fromSize, toSize);
+    if (bbox[0] >= bbox[2] || bbox[1] >= bbox[3]) continue;
     const origPoly = scalePolygon(rawPoly, fromSize, toSize);
     lines.push({
       text,
       confidence: clampConfidence(item.score),
-      poly: rawPoly.map((pt) => [Math.round(Number(pt[0]) || 0), Math.round(Number(pt[1]) || 0)]),
+      poly: scalePolygon(rawPoly, fromSize, fromSize),
       orig_poly: origPoly,
       bbox,
       orig_bbox: origBBox,

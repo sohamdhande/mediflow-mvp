@@ -15,8 +15,10 @@ const INIT_TIMEOUT_MS = 45000;
 
 let worker = null;
 let workerReady = false;
+let initializing = null;
 let lastInitError = null;
 let lastInitStage = 'starting worker';
+let failureStage = 'init_failed';
 let reqSeq = 0;
 const pending = new Map();
 
@@ -28,6 +30,10 @@ function resetWorker(err = null) {
       // Ignore terminate errors
     }
     worker = null;
+  }
+  if (workerReady && err && err.message !== 'OCR worker closed.') {
+    failureStage = 'prediction_failed';
+    lastInitError = err.message;
   }
   workerReady = false;
   if (err) {
@@ -42,9 +48,12 @@ function resetWorker(err = null) {
 function createWorker() {
   if (worker) return worker;
   worker = new Worker(new URL('./paddle-worker.js', import.meta.url), { type: 'module' });
+  const current = worker;
   worker.addEventListener('message', (event) => {
+    if (worker !== current) return;
     const { id, ok, result, error, stage, detail } = event.data || {};
     if (stage) {
+      if (!pending.has(id)) return;
       lastInitStage = detail || stage;
       const entry = pending.get(id);
       entry?.onStage?.({ phase: stage, detail: lastInitStage, percent: 100 });
@@ -62,7 +71,11 @@ function createWorker() {
     if (ok) entry.resolve(result);
     else entry.reject(new Error(error || 'OCR worker error.'));
   });
+  worker.addEventListener('messageerror', () => {
+    if (worker === current) resetWorker(new Error('Unreadable OCR worker response.'));
+  });
   worker.addEventListener('error', (event) => {
+    if (worker !== current) return;
     const err = new Error(event?.error?.message || event.message || 'OCR worker crashed.');
     resetWorker(err);
   });
@@ -73,18 +86,18 @@ function callWorker(type, payload, transfer = [], { timeoutMs = 0, onStage = nul
   const w = createWorker();
   const id = ++reqSeq;
   return new Promise((resolve, reject) => {
-    let timer = null;
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (!pending.has(id)) return;
-        pending.delete(id);
-        const err = new Error(`OCR ${type} timed out after ${Math.round(timeoutMs / 1000)}s (last step: ${lastInitStage}).`);
-        if (type === 'init') resetWorker(err);
-        else reject(err);
-      }, timeoutMs);
-    }
+    const timer = setTimeout(() => {
+      if (pending.has(id)) {
+        // resetWorker must still see this request so its promise rejects too.
+        resetWorker(new Error('OCR ' + type + ' timed out at ' + lastInitStage + '. Retry or use server OCR.'));
+      }
+    }, timeoutMs || 45000);
     pending.set(id, { resolve, reject, timer, onStage });
-    w.postMessage({ id, type, payload }, transfer);
+    try {
+      w.postMessage({ id, type, payload }, transfer);
+    } catch (err) {
+      resetWorker(err);
+    }
   });
 }
 
@@ -127,54 +140,76 @@ export async function getOcrEngineStatus() {
   } else if (workerReady) {
     state = 'ready';
   } else if (lastInitError) {
-    state = 'init_failed';
+    state = failureStage;
   } else {
     state = 'models_installed';
   }
   return { ...status, workerReady, state, initError: lastInitError };
 }
 
+function checkSupport() {
+  if (!globalThis.crypto?.subtle) throw Error('Open MediFlow over HTTPS or localhost for local OCR.');
+  if (!globalThis.Worker || !globalThis.OffscreenCanvas || !globalThis.createImageBitmap || !globalThis.WebAssembly) {
+    throw Error('Device OCR needs WebAssembly, workers and OffscreenCanvas. Server scanning is available.');
+  }
+}
+
 export async function installOcrEngine({ onProgress, signal } = {}) {
   lastInitError = null;
+  checkSupport();
   await downloadAndInstallModels({ onProgress, signal });
+  await disposeOcrWorker();
+  signal?.throwIfAborted();
   onProgress?.({ phase: 'initializing', percent: 100 });
-  await ensureWorkerInitialized({ onProgress });
+  await ensureWorkerInitialized({ onProgress, signal });
   return getOcrEngineStatus();
 }
 
-export async function ensureWorkerInitialized({ onProgress } = {}) {
-  if (workerReady && worker) return true;
+export function ensureWorkerInitialized(options = {}) {
+  if (workerReady && worker) return Promise.resolve(true);
+  if (!initializing) initializing = initialize(options).finally(() => { initializing = null; });
+  return initializing;
+}
+
+async function initialize({ onProgress, signal }) {
+  const cancel = () => resetWorker(new Error('Initialization cancelled.'));
+  signal?.addEventListener('abort', cancel, { once: true });
+  lastInitStage = 'starting worker';
   lastInitError = null;
   try {
+    checkSupport();
     onProgress?.({ phase: 'verifying', percent: 100 });
     const { detBytes, recBytes } = await loadModelBlobs();
     onProgress?.({ phase: 'initializing', percent: 100 });
-    const detCopy = detBytes.slice(0);
-    const recCopy = recBytes.slice(0);
+    signal?.throwIfAborted();
     await callWorker(
       'init',
       {
-        detBytes: detCopy,
-        recBytes: recCopy,
+        detBytes,
+        recBytes,
         detModelName: MODEL_ASSETS[0].name,
         recModelName: MODEL_ASSETS[1].name,
         wasmPaths: ORT_WASM_PATHS,
         numThreads: 1, // Conservative mobile-safe WASM thread count (no COOP/COEP required)
       },
-      [detCopy, recCopy],
+      [detBytes, recBytes],
       {
         timeoutMs: INIT_TIMEOUT_MS,
         onStage: (info) => onProgress?.(info),
       }
     );
+    signal?.throwIfAborted();
     workerReady = true;
     lastInitError = null;
-    await recordLastInit();
+    void recordLastInit().catch(() => {});
     return true;
   } catch (err) {
-    workerReady = false;
+    resetWorker(err);
+    failureStage = 'init_failed';
     lastInitError = err?.message || String(err);
     throw err;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
   }
 }
 
@@ -183,7 +218,7 @@ export async function runLocalOcrOnQueue(files, { onPageProgress, signal } = {})
   if (!status.installed) {
     return null;
   }
-  await ensureWorkerInitialized();
+  await ensureWorkerInitialized({signal});
 
   const results = [];
   for (let i = 0; i < files.length; i++) {
@@ -200,6 +235,7 @@ export async function runLocalOcrOnQueue(files, { onPageProgress, signal } = {})
       const imageSha256 = await sha256Hex(arrayBuf);
       const prepared = await prepareBitmapForOcr(new Blob([arrayBuf], { type: file.type || 'image/jpeg' }));
 
+      lastInitStage = 'page ' + uploadOrder;
       const rawResult = await callWorker(
         'predict',
         {
@@ -212,41 +248,52 @@ export async function runLocalOcrOnQueue(files, { onPageProgress, signal } = {})
         [prepared.bitmap]
       );
 
-      results.push(
-        normalizePaddleResult({
-          rawResult,
-          uploadOrder,
-          imageSha256,
-          origWidth: prepared.origWidth,
-          origHeight: prepared.origHeight,
-          procWidth: prepared.procWidth,
-          procHeight: prepared.procHeight,
-          modelVersion: MODEL_MANIFEST.modelVersion,
-          detModelName: MODEL_ASSETS[0].name,
-          recModelName: MODEL_ASSETS[1].name,
-        })
-      );
+      if (!rawResult?.items?.some(i => i.text?.trim())) continue;
+      const result = normalizePaddleResult({
+        rawResult,
+        uploadOrder,
+        imageSha256,
+        origWidth: prepared.origWidth,
+        origHeight: prepared.origHeight,
+        procWidth: prepared.procWidth,
+        procHeight: prepared.procHeight,
+        modelVersion: MODEL_MANIFEST.modelVersion,
+        detModelName: MODEL_ASSETS[0].name,
+        recModelName: MODEL_ASSETS[1].name,
+      });
+      if (result.lines.length) results.push(result);
     } catch (pageErr) {
+      if (!workerReady) {
+        failureStage = 'prediction_failed';
+        lastInitError = 'Prediction failed. ' + (pageErr?.message || 'Local OCR stopped.');
+        break;
+      }
       console.warn(`Local OCR skipped page ${uploadOrder}:`, pageErr?.message || pageErr);
     }
+  }
+  if (!results.length && files.length && workerReady) {
+    failureStage = 'prediction_failed';
+    lastInitError = 'No usable local text on these pages. Check image quality and retry.';
+    resetWorker(new Error(lastInitError));
   }
   return results.length > 0 ? results : null;
 }
 
 export async function disposeOcrWorker() {
-  if (!worker) return;
+  const current = worker;
+  if (!current) return;
   try {
-    await callWorker('dispose', {});
+    await callWorker('dispose', {}, [], {timeoutMs: 2000});
   } catch {
-    // Ignore errors during teardown
+    // A failed worker is terminated below.
+  } finally {
+    if (worker === current) resetWorker(new Error('OCR worker closed.'));
   }
-  worker.terminate();
-  worker = null;
-  workerReady = false;
 }
 
 export async function removeOcrEngine() {
   await disposeOcrWorker();
+  lastInitError = null;
   await deleteInstalledModels();
   return getOcrEngineStatus();
 }

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import os
 import sqlite3
 import tempfile
 from contextlib import asynccontextmanager
@@ -7,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
@@ -62,6 +64,9 @@ _has_real_api_key = config.has_real_api_key
 async def lifespan(_app: FastAPI):
     db.init_db()
     pipeline.recover_interrupted_work()
+    with db.get_conn(write=True) as conn:
+        conn.execute("""UPDATE scan_jobs SET status='failed', error='Server restarted. Resume this scan.'
+                        WHERE status='running'""")
     alerts.send_telegram_alert("✅ MediFlow server started.", key="startup", cooldown=60)
     yield
 
@@ -170,7 +175,8 @@ def static_ocr_dist(filepath: str, _user: dict[str, str] = Depends(require_user)
     }.get(suffix)
     if not media:
         raise HTTPException(status_code=403, detail="Disallowed OCR asset type.")
-    headers = {"Cache-Control": "private, max-age=604800, immutable"} if suffix == ".wasm" else {}
+    hashed = filepath.startswith("assets/")
+    headers = {"Cache-Control": "private, max-age=604800, immutable" if hashed else "private, no-cache"}
     return FileResponse(target, media_type=media, headers=headers)
 
 
@@ -243,6 +249,9 @@ def health(request: Request) -> dict[str, Any]:
         "ai_provider": provider,
         "ai_configured": configured,
         "model": cfg.get("model"),
+        "temporary_storage": os.getenv("MEDIFLOW_TEMPORARY_STORAGE", "").lower() == "true",
+        "max_file_bytes": config.MAX_FILE_BYTES,
+        "max_total_upload_bytes": config.MAX_TOTAL_UPLOAD_BYTES,
         "max_photos": config.MAX_INVOICE_PAGES,
         "max_invoice_pages": config.MAX_INVOICE_PAGES,
         "max_session_photos": config.MAX_SESSION_PHOTOS,
@@ -309,23 +318,108 @@ async def create_session_route(
 @app.get("/api/sessions")
 def list_sessions(
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     _user: dict[str, str] = Depends(require_user),
 ) -> dict[str, Any]:
-    return {"sessions": db.list_sessions(limit=limit)}
+    owner = None if _user["role"] == "admin" else _user["username"]
+    rows = db.list_sessions(limit=limit + 1, offset=offset, owner=owner)
+    return {"sessions": rows[:limit], "has_more": len(rows) > limit}
+
+
+# Scan-specific resources follow the same owner/admin rule as OCR ingestion.
+# Templates and supplier profiles remain shared across the agency.
+_SCAN_RESOURCES = {
+    "session_id": "scan_sessions s WHERE s.id=?",
+    "photo_id": "uploaded_photos p JOIN scan_sessions s ON s.id=p.session_id WHERE p.id=?",
+    "group_id": "invoice_groups g JOIN scan_sessions s ON s.id=g.session_id WHERE g.id=?",
+    **{key: f"{table} t JOIN invoice_groups g ON g.id=t.group_id JOIN scan_sessions s ON s.id=g.session_id WHERE t.id=?"
+       for key, table in (("batch_id", "extraction_batches"), ("item_id", "medicine_items"),
+                          ("issue_id", "validation_issues"), ("export_id", "generated_exports"),
+                          ("crop_id", "critical_field_evidence"))},
+}
+
+
+def _check_access(user: dict[str, str], resource: str, key: str) -> None:
+    if user.get("role") == "admin":
+        return
+    with db.get_conn() as conn:
+        row = conn.execute("SELECT s.created_by FROM " + _SCAN_RESOURCES[resource], (key,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Scan resource not found.")
+    if row["created_by"] != user["username"]:
+        raise HTTPException(403, "You do not own this scan session.")
+
+
+def scan_user(request: Request, user: dict[str, str] = Depends(require_user)) -> dict[str, str]:
+    for resource, key in request.path_params.items():
+        if resource in _SCAN_RESOURCES:
+            _check_access(user, resource, key)
+    return user
 
 
 @app.get("/api/sessions/{session_id}")
-def get_session_route(session_id: str, _user: dict[str, str] = Depends(require_user)) -> dict[str, Any]:
+def get_session_route(session_id: str, _user: dict[str, str] = Depends(scan_user)) -> dict[str, Any]:
     detail = db.get_session_detail(session_id)
     if not detail:
         raise HTTPException(status_code=404, detail="Scan session not found.")
     return detail
 
 
-@app.delete("/api/sessions/{session_id}")
-def delete_session(session_id: str, request: Request, _user: dict[str, str] = Depends(require_user)) -> dict[str, str]:
+def _process_saved_scan(sid: str, mode: str) -> None:
+    error = None
+    try:
+        with db.get_conn() as conn:
+            has_groups = conn.execute("SELECT 1 FROM invoice_groups WHERE session_id=?", (sid,)).fetchone()
+        if mode == "group":
+            pipeline.classify_and_group_session(sid)
+        elif has_groups:
+            pipeline.extract_session(sid)
+        else:
+            pipeline.process_session(sid)
+    except HTTPException as exc:
+        error = str(exc.detail)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Scan %s interrupted (%s)", sid, type(exc).__name__)
+        error = "Processing interrupted. Resume the saved scan."
+    finally:
+        with db.get_conn(write=True) as conn:
+            conn.execute("UPDATE scan_jobs SET status=?, error=?, updated_at=? WHERE session_id=?",
+                         ("failed" if error else "done", error, db.utc_now(), sid))
+
+
+@app.post("/api/sessions/{session_id}/process", status_code=202)
+def process_saved_scan(session_id: str, request: Request, tasks: BackgroundTasks,
+                       mode: str = Query("scan", pattern="^(group|scan)$"),
+                       _user: dict[str, str] = Depends(scan_user)):
     verify_same_origin(request)
     with db.get_conn(write=True) as conn:
+        if not conn.execute("SELECT 1 FROM scan_sessions WHERE id=?", (session_id,)).fetchone():
+            raise HTTPException(404, "Scan not found.")
+        claimed = conn.execute("""INSERT INTO scan_jobs(session_id,status,updated_at) VALUES (?,'running',?)
+            ON CONFLICT(session_id) DO UPDATE SET status='running',error=NULL,updated_at=excluded.updated_at
+            WHERE scan_jobs.status!='running'""", (session_id, db.utc_now()))
+        if claimed.rowcount:
+            tasks.add_task(_process_saved_scan, session_id, mode)
+    return {"session_id": session_id, "status": "running"}
+
+
+@app.get("/api/sessions/{session_id}/progress")
+def scan_progress(session_id: str, _user: dict[str, str] = Depends(scan_user)):
+    with db.get_conn() as conn:
+        row = conn.execute("""SELECT s.status AS stage, COALESCE(j.status,'idle') AS status, j.error
+                              FROM scan_sessions s LEFT JOIN scan_jobs j ON j.session_id=s.id
+                              WHERE s.id=?""", (session_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Scan not found.")
+    return dict(row)
+
+
+@app.delete("/api/sessions/{session_id}")
+def delete_session(session_id: str, request: Request, _user: dict[str, str] = Depends(scan_user)) -> dict[str, str]:
+    verify_same_origin(request)
+    with db.get_conn(write=True) as conn:
+        if conn.execute("SELECT 1 FROM scan_jobs WHERE session_id=? AND status='running'", (session_id,)).fetchone():
+            raise HTTPException(409, "Wait for the scan to finish before deleting it.")
         exports = conn.execute("""SELECT file_path FROM generated_exports e JOIN invoice_groups g ON g.id=e.group_id
                                   WHERE g.session_id=?""", (session_id,)).fetchall()
         crops = conn.execute("""SELECT crop_path FROM critical_field_evidence e JOIN invoice_groups g ON g.id=e.group_id
@@ -352,7 +446,7 @@ def delete_session(session_id: str, request: Request, _user: dict[str, str] = De
 async def classify_session_route(
     session_id: str,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     return await run_in_threadpool(pipeline.classify_and_group_session, session_id)
@@ -362,7 +456,7 @@ async def classify_session_route(
 async def extract_session_route(
     session_id: str,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     return await run_in_threadpool(pipeline.extract_session, session_id)
@@ -403,7 +497,7 @@ def save_client_ocr_results(
     session_id: str,
     payload: ClientOcrResultsRequest,
     request: Request,
-    user: dict[str, str] = Depends(require_user),
+    user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     """
     Persist on-device PaddleOCR results matched strictly by (upload_order, image_sha256).
@@ -421,14 +515,18 @@ def save_client_ocr_results(
             raise HTTPException(status_code=403, detail="You do not own this scan session.")
 
         photos = conn.execute(
-            "SELECT id, upload_order, sha256 FROM uploaded_photos WHERE session_id = ? ORDER BY upload_order",
+            "SELECT id, upload_order, sha256, width, height FROM uploaded_photos WHERE session_id = ? ORDER BY upload_order",
             (session_id,),
         ).fetchall()
         by_order = {int(r["upload_order"]): r for r in photos}
         if len(payload.results) > len(photos):
             raise HTTPException(status_code=400, detail="OCR results exceed session photo count.")
 
+        seen = set()
         for page_res in payload.results:
+            if page_res.upload_order in seen:
+                raise HTTPException(400, "Each OCR page must occur once.")
+            seen.add(page_res.upload_order)
             photo_row = by_order.get(page_res.upload_order)
             if not photo_row:
                 raise HTTPException(status_code=400, detail=f"No photo at upload_order {page_res.upload_order}.")
@@ -437,21 +535,32 @@ def save_client_ocr_results(
                     status_code=409,
                     detail=f"Image SHA-256 mismatch at upload_order {page_res.upload_order}.",
                 )
+            if (page_res.orig_width, page_res.orig_height) != (photo_row["width"], photo_row["height"]):
+                raise HTTPException(400, "OCR dimensions differ from the original photo.")
+            if page_res.coordinate_system != "xyxy_pixel_top_left":
+                raise HTTPException(400, "Unexpected OCR coordinate system.")
+            if abs(page_res.width * page_res.orig_height - page_res.height * page_res.orig_width) > max(page_res.orig_width, page_res.orig_height):
+                raise HTTPException(400, "Incorrect OCR aspect ratio.")
             lines_payload = []
             full_text_lines = []
             for ln in page_res.lines:
+                if not ln.text.strip():
+                    continue
                 x1, y1, x2, y2 = ln.bbox
                 ox1, oy1, ox2, oy2 = ln.orig_bbox
-                if not (0 <= x1 <= x2 <= page_res.width and 0 <= y1 <= y2 <= page_res.height):
+                if not (0 <= x1 < x2 <= page_res.width and 0 <= y1 < y2 <= page_res.height):
                     raise HTTPException(
                         status_code=400,
                         detail=f"Invalid bbox coordinates on upload_order {page_res.upload_order}.",
                     )
-                if not (0 <= ox1 <= ox2 <= page_res.orig_width and 0 <= oy1 <= oy2 <= page_res.orig_height):
+                if not (0 <= ox1 < ox2 <= page_res.orig_width and 0 <= oy1 < oy2 <= page_res.orig_height):
                     raise HTTPException(
                         status_code=400,
                         detail=f"Invalid orig_bbox coordinates on upload_order {page_res.upload_order}.",
                     )
+                for poly, w, h in ((ln.poly, page_res.width, page_res.height), (ln.orig_poly, page_res.orig_width, page_res.orig_height)):
+                    if any(len(pt) != 2 or not (0 <= pt[0] <= w and 0 <= pt[1] <= h) for pt in poly):
+                        raise HTTPException(400, "Invalid OCR polygon.")
                 full_text_lines.append(ln.text)
                 lines_payload.append({
                     "text": ln.text,
@@ -463,6 +572,8 @@ def save_client_ocr_results(
                     "words": [],
                 })
 
+            if not lines_payload:
+                continue  # Leave server fallback available for blank pages.
             stored = {
                 "engine": "paddleocr-js",
                 "model_version": page_res.model_version,
@@ -482,6 +593,12 @@ def save_client_ocr_results(
                 "warnings": [],
             }
             photo_id = photo_row["id"]
+            if conn.execute("SELECT 1 FROM invoice_pages WHERE photo_id=?", (photo_id,)).fetchone():
+                existing = conn.execute("SELECT result_json FROM ocr_cache WHERE photo_id=? AND engine='paddleocr-js'", (photo_id,)).fetchone()
+                if existing and db.json_loads(existing[0]) == stored:
+                    saved_ids.append(photo_id)
+                    continue
+                raise HTTPException(409, "OCR submission closed after grouping. Resume the existing scan.")
             conn.execute(
                 "INSERT OR REPLACE INTO ocr_cache (photo_id, engine, result_json, created_at) VALUES (?, ?, ?, ?)",
                 (photo_id, "paddleocr-js", db.json_dumps(stored), now),
@@ -495,7 +612,7 @@ def save_client_ocr_results(
 def serve_photo(
     photo_id: str,
     variant: str = Query(default="original", pattern="^(original|enhanced)$"),
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> FileResponse:
     with db.get_conn() as conn:
         row = conn.execute("SELECT original_path, enhanced_path, content_type FROM uploaded_photos WHERE id = ?", (photo_id,)).fetchone()
@@ -511,7 +628,7 @@ def serve_photo(
 # --- Invoice Group Management ---
 
 @app.get("/api/groups/{group_id}")
-def get_group_route(group_id: str, _user: dict[str, str] = Depends(require_user)) -> dict[str, Any]:
+def get_group_route(group_id: str, _user: dict[str, str] = Depends(scan_user)) -> dict[str, Any]:
     g = db.get_group_detail(group_id)
     if not g:
         raise HTTPException(status_code=404, detail="Invoice group not found.")
@@ -523,7 +640,7 @@ def create_group_route(
     session_id: str,
     payload: CreateGroupRequest,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     now = db.utc_now()
@@ -532,8 +649,8 @@ def create_group_route(
         srow = conn.execute("SELECT id, status FROM scan_sessions WHERE id = ?", (session_id,)).fetchone()
         if not srow:
             raise HTTPException(status_code=404, detail="Scan session not found.")
-        if srow["status"] == "classifying":
-            raise HTTPException(409, "Classification is still running.")
+        if srow["status"] in ("uploaded", "failed", "classifying", "processing"):
+            raise HTTPException(409, "Finish grouping and wait for processing to stop before creating a group.")
         tpl = pipeline._default_template_id(conn)
         conn.execute(
             """
@@ -548,7 +665,9 @@ def create_group_route(
             (gid, now),
         )
         if payload.photo_ids:
-            pipeline._move_pages(conn, payload.photo_ids, gid)
+            changed = pipeline._move_pages(conn, payload.photo_ids, gid)
+    if payload.photo_ids:
+        pipeline.refresh_page_evidence(*changed)
     return db.get_group_detail(gid) or {}
 
 
@@ -557,7 +676,7 @@ def move_page_route(
     group_id: str,
     payload: MovePageRequest,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     try:
@@ -572,7 +691,7 @@ def split_group_route(
     group_id: str,
     payload: SplitGroupRequest,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     try:
@@ -585,9 +704,11 @@ def split_group_route(
 def merge_groups_route(
     payload: MergeGroupsRequest,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
+    _check_access(_user, "group_id", payload.source_group_id)
+    _check_access(_user, "group_id", payload.target_group_id)
     try:
         return pipeline.merge_groups(payload.source_group_id, payload.target_group_id)
     except ValueError as exc:
@@ -599,7 +720,7 @@ def reorder_pages_route(
     group_id: str,
     payload: ReorderPagesRequest,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     return pipeline.reorder_pages(group_id, payload.photo_ids)
@@ -611,7 +732,7 @@ def set_page_role_route(
     photo_id: str,
     payload: SetPageRoleRequest,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     with db.get_conn(write=True) as conn:
@@ -627,6 +748,7 @@ def set_page_role_route(
         if res.rowcount == 0:
             raise HTTPException(status_code=404, detail="Page not found in group.")
         pipeline._reindex_and_rebuild_batches(conn, group_id)
+    pipeline.refresh_page_evidence(group_id)
     return db.get_group_detail(group_id) or {}
 
 
@@ -634,7 +756,7 @@ def set_page_role_route(
 async def extract_group_route(
     group_id: str,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     return await run_in_threadpool(pipeline.extract_group, group_id)
@@ -644,7 +766,7 @@ async def extract_group_route(
 def retry_batch_route(
     batch_id: str,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     result = pipeline.run_batch_extraction(batch_id)
@@ -658,7 +780,7 @@ def retry_batch_route(
 def cancel_group_route(
     group_id: str,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     with db.get_conn(write=True) as conn:
@@ -677,12 +799,52 @@ def cancel_group_route(
 
 # --- Header, Items, Validation Issues, Approval ---
 
+def _save_header(conn, gid, values, username, now):
+    from backend.critical_fields import normalize_identifier_for_search, parse_date_preserve_raw
+    pipeline.require_editable(conn, gid)
+    header = conn.execute("SELECT * FROM invoice_headers WHERE group_id=?", (gid,)).fetchone()
+    updates = {field: value for field, value in values.items() if field in pipeline.HEADER_FIELDS and header[field] != value}
+    if not updates:
+        return
+    for field, value in list(updates.items()):
+        if field in ("invoice_number", "supplier_gstin", "buyer_gstin"):
+            updates[field + "_raw"] = value
+        normalized = normalize_identifier_for_search(value) or None
+        if field == "invoice_number":
+            updates["invoice_number_normalized"] = normalized
+        if field == "invoice_date":
+            normalized = parse_date_preserve_raw(value)["normalized"]
+        conn.execute("""UPDATE critical_field_evidence SET raw_value=?, normalized_value=?,
+                     corrected_value=?, corrected_by=?, corrected_at=?, confirmed=0, confirmed_by=NULL,
+                     confirmed_at=NULL, status='review', ambiguity_reason='Header edited. Check the new value against the photo.',
+                     updated_at=? WHERE group_id=? AND field_name=? AND item_id IS NULL""",
+                     (value, normalized, value, username, now, now, gid, field))
+    assignments = ", ".join(f"{name}=?" for name in updates)
+    conn.execute(f"UPDATE invoice_headers SET {assignments}, updated_at=? WHERE group_id=?", (*updates.values(), now, gid))
+    if "supplier_gstin" in updates:
+        supplier = pipeline._find_matching_supplier(conn, updates["supplier_gstin"]) or {}
+        conn.execute("UPDATE invoice_groups SET supplier_id=?,template_id=? WHERE id=?",
+                     (supplier.get("id"), supplier.get("default_template_id") or pipeline._default_template_id(conn), gid))
+    if "supplier_name" in updates or "invoice_number" in updates:
+        name = updates.get("supplier_name", header["supplier_name"]) or "Unidentified invoice"
+        number = updates.get("invoice_number", header["invoice_number"])
+        conn.execute("UPDATE invoice_groups SET label=? WHERE id=?", (name + (" · " + number if number else ""), gid))
+    conn.execute("""UPDATE validation_issues SET acknowledged=0, acknowledged_by=NULL, acknowledged_at=NULL
+                    WHERE group_id=? AND item_id IS NULL AND code NOT LIKE 'OCR_%'""", (gid,))
+    for field in values:
+        if field in updates:
+            conn.execute("""UPDATE validation_issues SET acknowledged=0, acknowledged_by=NULL, acknowledged_at=NULL,
+                         message=? WHERE group_id=? AND code='OCR_AI_CONFLICT' AND field=?""",
+                         (f"Check the edited {field} against the photo.", gid, field))
+    pipeline._validate_in_conn(conn, gid)
+
+
 @app.patch("/api/groups/{group_id}/header")
 def update_header_route(
     group_id: str,
     payload: UpdateHeaderRequest,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     data = payload.model_dump(exclude_unset=True)
@@ -690,23 +852,7 @@ def update_header_route(
         return get_group_route(group_id, _user)
     now = db.utc_now()
     with db.get_conn(write=True) as conn:
-        pipeline.require_editable(conn, group_id)
-        set_clause = ", ".join(f"{k} = ?" for k in data) + ", updated_at = ?"
-        conn.execute(f"UPDATE invoice_headers SET {set_clause} WHERE group_id = ?", [*data.values(), now, group_id])
-        if "supplier_gstin" in data:
-            supplier = pipeline._find_matching_supplier(conn, data["supplier_gstin"])
-            conn.execute("UPDATE invoice_groups SET supplier_id=? WHERE id=?", (supplier["id"] if supplier else None, group_id))
-        conn.execute("""UPDATE validation_issues SET acknowledged=0, acknowledged_by=NULL, acknowledged_at=NULL
-                        WHERE group_id=? AND item_id IS NULL""", (group_id,))
-        # Refresh label if supplier name or invoice number changed.
-        if "supplier_name" in data or "invoice_number" in data:
-            hrow = conn.execute("SELECT supplier_name, invoice_number FROM invoice_headers WHERE group_id = ?", (group_id,)).fetchone()
-            if hrow:
-                label = (hrow["supplier_name"] or "Unidentified invoice").strip()
-                if hrow["invoice_number"]:
-                    label = f"{label} · {hrow['invoice_number'].strip()}"
-                conn.execute("UPDATE invoice_groups SET label = ?, updated_at = ? WHERE id = ?", (label, now, group_id))
-        pipeline._validate_in_conn(conn, group_id)
+        _save_header(conn, group_id, data, _user["username"], now)
     return db.get_group_detail(group_id) or {}
 
 
@@ -715,7 +861,7 @@ def set_group_template_route(
     group_id: str,
     request: Request,
     template_id: str = Query(...),
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     with db.get_conn(write=True) as conn:
@@ -748,7 +894,7 @@ def add_item_route(
     group_id: str,
     payload: MedicineItemPayload,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     data = payload.model_dump()
@@ -783,7 +929,7 @@ def update_item_route(
     item_id: str,
     payload: MedicineItemPayload,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     data = payload.model_dump(exclude_unset=True)
@@ -808,7 +954,7 @@ def update_item_route(
 def delete_item_route(
     item_id: str,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     with db.get_conn(write=True) as conn:
@@ -826,13 +972,15 @@ def delete_item_route(
 def acknowledge_issue_route(
     issue_id: str,
     request: Request,
-    user: dict[str, str] = Depends(require_user),
+    user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
-    with db.get_conn() as conn:
+    with db.get_conn(write=True) as conn:
         row = conn.execute("SELECT group_id, code FROM validation_issues WHERE id = ?", (issue_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Validation issue not found.")
+        if row["code"] == "OCR_AI_CONFLICT":
+            raise HTTPException(409, "Choose the printed value or keep the invoice header in OCR evidence.")
         if row["code"] == "INVALID_NUMBER":
             raise HTTPException(409, "Correct the invalid number or clear the unreadable value before approval.")
         if row["code"] == "EMPTY_EXPORT_QUANTITY":
@@ -850,7 +998,7 @@ def approve_group_route(
     group_id: str,
     payload: ApproveGroupRequest,
     request: Request,
-    user: dict[str, str] = Depends(require_user),
+    user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     """Recheck the invoice and require all open issues to be resolved before approval.
 
@@ -861,6 +1009,8 @@ def approve_group_route(
     now = db.utc_now()
     with db.get_conn(write=True) as conn:
         group = pipeline.require_editable(conn, group_id)
+        if conn.execute("SELECT 1 FROM scan_jobs WHERE session_id=? AND status='running'", (group["session_id"],)).fetchone():
+            raise HTTPException(409, "Wait for verification to finish before approval.")
         if group["is_non_invoice"] or conn.execute(
             "SELECT 1 FROM extraction_batches WHERE group_id=? AND status!='succeeded'", (group_id,)
         ).fetchone():
@@ -912,20 +1062,22 @@ def preview_export_route(
     group_id: str,
     request: Request,
     template_id: str | None = Query(default=None),
-    _user: dict[str, str] = Depends(require_user),
+    format: str = Query(default="import", pattern="^(csv|xlsx|import)$"),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     group, template, supplier = _resolve_group_export_context(group_id, template_id)
     headers, rows = csv_engine.build_rows_for_template(
         template=template,
         header=group.get("header") or {},
-        items=group["items"][:15],
+        items=group["items"],
         supplier=supplier,
     )
     return {
         "template_name": template["name"],
-        "headers": headers,
-        "rows": rows[:15],
+        "headers": [csv_engine.spreadsheet_cell(v) for v in headers] if format == "csv" else headers,
+        "rows": [[csv_engine.spreadsheet_cell(v) for v in row] for row in rows] if format == "csv" else rows,
+        "formula_like": any(csv_engine.spreadsheet_cell(v) != v for row in [headers, *rows] for v in row),
         "total_rows": len(group["items"]),
     }
 
@@ -935,8 +1087,8 @@ def export_group_route(
     group_id: str,
     request: Request,
     template_id: str | None = Query(default=None),
-    format: str = Query(default="csv", pattern="^(csv|xlsx)$"),
-    user: dict[str, str] = Depends(require_user),
+    format: str = Query(default="csv", pattern="^(csv|xlsx|import)$"),
+    user: dict[str, str] = Depends(scan_user),
 ) -> Response:
     verify_same_origin(request)
     # Serialize approval check and archival with edits so stale snapshots cannot regain approval.
@@ -952,26 +1104,10 @@ def export_group_route(
                 raise HTTPException(status_code=409, detail="Export blocked: missing invoice pages detected. Acknowledge or upload missing pages first.")
         if not group.get("items"):
             raise HTTPException(status_code=400, detail="Export blocked: invoice has no medicine items.")
+        if any(not issue["acknowledged"] for issue in group["issues"]):
+            raise HTTPException(409, "Export blocked: resolve all outstanding review issues.")
         if group["status"] not in ("approved", "exported"):
             raise HTTPException(status_code=409, detail="Export blocked: approve the invoice after operator review before exporting.")
-
-        if format == "xlsx":
-            import re as _re
-
-            headers, rows = csv_engine.build_rows_for_template(
-                template=template,
-                header=group.get("header") or {},
-                items=group.get("items") or [],
-                supplier=supplier,
-            )
-            xlsx_bytes = csv_engine.render_xlsx_bytes(headers, rows)
-            safe_inv = _re.sub(r"[^a-zA-Z0-9_-]", "_", str((group.get("header") or {}).get("invoice_number") or group_id))[:60]
-            filename = f"{safe_inv}_MediVision.xlsx"
-            return Response(
-                content=xlsx_bytes,
-                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-            )
 
         exp = csv_engine.generate_and_store_export(
             group_id=group_id,
@@ -980,11 +1116,12 @@ def export_group_route(
             items=group.get("items") or [],
             supplier=supplier,
             generated_by=user["username"],
+            file_format=format,
             conn=conn,
         )
     return Response(
-        content=exp["csv_bytes"],
-        media_type="text/csv; charset=utf-8",
+        content=exp["content"],
+        media_type=exp["media_type"],
         headers={
             "Content-Disposition": f'attachment; filename="{exp["filename"]}"',
             "X-Export-Id": exp["id"],
@@ -993,7 +1130,7 @@ def export_group_route(
 
 
 @app.get("/api/exports/{export_id}/download")
-def download_export_route(export_id: str, _user: dict[str, str] = Depends(require_user)) -> FileResponse:
+def download_export_route(export_id: str, _user: dict[str, str] = Depends(scan_user)) -> FileResponse:
     with db.get_conn() as conn:
         row = conn.execute("SELECT filename, file_path FROM generated_exports WHERE id = ?", (export_id,)).fetchone()
     if not row:
@@ -1001,7 +1138,7 @@ def download_export_route(export_id: str, _user: dict[str, str] = Depends(requir
     path = Path(row["file_path"])
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Export file is missing.")
-    return FileResponse(path, media_type="text/csv", filename=row["filename"])
+    return FileResponse(path, media_type=csv_engine.XLSX_TYPE if path.suffix == ".xlsx" else "text/csv", filename=row["filename"])
 
 
 # --- Multi-Template Manager (CSV + Excel .xlsx) ---
@@ -1081,6 +1218,8 @@ def update_template_route(
         if payload.supplier_id and not conn.execute("SELECT 1 FROM suppliers WHERE id=?", (payload.supplier_id,)).fetchone():
             raise HTTPException(404, "Supplier not found.")
         if db.json_loads(existing["mapping_json"]) != payload.mapping or (
+            "date_format" in payload.model_fields_set and existing["date_format"] != payload.date_format
+        ) or (
             "encoding" in payload.model_fields_set and existing["encoding"] != payload.encoding
         ):
             conn.execute("""UPDATE invoice_groups SET status='review' WHERE template_id=?
@@ -1202,7 +1341,7 @@ def update_supplier_route(
         current = conn.execute("SELECT * FROM suppliers WHERE id=?", (supplier_id,)).fetchone()
         if not current:
             raise HTTPException(404, "Supplier profile not found.")
-        if ("product_code_map" in payload.model_fields_set and
+        if current["default_date_format"] != payload.default_date_format or ("product_code_map" in payload.model_fields_set and
                 db.json_loads(current["product_code_map_json"], {}) != payload.product_code_map):
             conn.execute("UPDATE invoice_groups SET status='review' WHERE supplier_id=? AND status IN ('approved','exported')",
                          (supplier_id,))
@@ -1266,7 +1405,7 @@ def _serialize_evidence(row: sqlite3.Row) -> dict[str, Any]:
 
 
 @app.get("/api/groups/{group_id}/evidence")
-def get_group_evidence_route(group_id: str, _user: dict[str, str] = Depends(require_user)) -> dict[str, Any]:
+def get_group_evidence_route(group_id: str, _user: dict[str, str] = Depends(scan_user)) -> dict[str, Any]:
     with db.get_conn() as conn:
         rows = conn.execute(
             "SELECT * FROM critical_field_evidence WHERE group_id = ? AND item_id IS NULL ORDER BY field_name ASC",
@@ -1279,7 +1418,7 @@ def get_group_evidence_route(group_id: str, _user: dict[str, str] = Depends(requ
 async def verify_group_evidence_route(
     group_id: str,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     group = db.get_group_detail(group_id)
@@ -1306,22 +1445,10 @@ def confirm_evidence_route(
     group_id: str,
     field_name: str,
     request: Request,
-    user: dict[str, str] = Depends(require_user),
+    user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
-    now = db.utc_now()
-    with db.get_conn(write=True) as conn:
-        res = conn.execute(
-            "UPDATE critical_field_evidence SET confirmed = 1, confirmed_by = ?, confirmed_at = ?, status = 'verified', updated_at = ? WHERE group_id = ? AND field_name = ? AND item_id IS NULL",
-            (user["username"], now, now, group_id, field_name),
-        )
-        if res.rowcount == 0:
-            raise HTTPException(404, "Evidence record not found.")
-        row = conn.execute(
-            "SELECT * FROM critical_field_evidence WHERE group_id = ? AND field_name = ? AND item_id IS NULL",
-            (group_id, field_name),
-        ).fetchone()
-    return _serialize_evidence(row)
+    return _resolve_evidence(group_id, field_name, None, request, user)
 
 
 @app.patch("/api/groups/{group_id}/evidence/{field_name}")
@@ -1330,58 +1457,45 @@ def correct_evidence_route(
     field_name: str,
     payload: CorrectEvidenceRequest,
     request: Request,
-    user: dict[str, str] = Depends(require_user),
+    user: dict[str, str] = Depends(scan_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
-    from backend.critical_fields import normalize_identifier_for_search
+    return _resolve_evidence(group_id, field_name, payload.raw_value, request, user)
 
-    raw_val = payload.raw_value.strip()
-    norm_val = normalize_identifier_for_search(raw_val)
+
+def _resolve_evidence(group_id, field_name, correction, request, user):
+    from backend.critical_fields import normalize_identifier_for_search, parse_date_preserve_raw
+    if field_name not in ("invoice_number", "supplier_gstin", "buyer_gstin", "invoice_date", "order_number", "irn"):
+        raise HTTPException(400, "Unsupported evidence field.")
     now = db.utc_now()
     with db.get_conn(write=True) as conn:
-        existing = conn.execute(
-            "SELECT id FROM critical_field_evidence WHERE group_id = ? AND field_name = ? AND item_id IS NULL",
-            (group_id, field_name),
-        ).fetchone()
-        if not existing:
+        pipeline.require_editable(conn, group_id)
+        row = conn.execute("""SELECT * FROM critical_field_evidence WHERE group_id=? AND field_name=?
+                              AND item_id IS NULL""", (group_id, field_name)).fetchone()
+        if not row:
             raise HTTPException(404, "Evidence record not found.")
-        # Preserve original ocr_value & vision_value untouched!
-        conn.execute(
-            """
-            UPDATE critical_field_evidence
-            SET raw_value = ?, normalized_value = ?, corrected_value = ?, corrected_by = ?, corrected_at = ?,
-                confirmed = 1, confirmed_by = ?, confirmed_at = ?, status = 'verified', ambiguity_reason = NULL, updated_at = ?
-            WHERE id = ?
-            """,
-            (raw_val, norm_val, raw_val, user["username"], now, user["username"], now, now, existing["id"]),
-        )
-        if field_name == "invoice_number":
-            conn.execute(
-                "UPDATE invoice_headers SET invoice_number = ?, invoice_number_raw = ?, invoice_number_normalized = ?, updated_at = ? WHERE group_id = ?",
-                (raw_val, raw_val, norm_val, now, group_id),
-            )
-        elif field_name == "supplier_gstin":
-            conn.execute(
-                "UPDATE invoice_headers SET supplier_gstin = ?, supplier_gstin_raw = ?, updated_at = ? WHERE group_id = ?",
-                (raw_val, raw_val, now, group_id),
-            )
-        elif field_name == "buyer_gstin":
-            conn.execute(
-                "UPDATE invoice_headers SET buyer_gstin = ?, buyer_gstin_raw = ?, updated_at = ? WHERE group_id = ?",
-                (raw_val, raw_val, now, group_id),
-            )
-        elif field_name in ("invoice_date", "order_number", "irn"):
-            conn.execute(
-                f"UPDATE invoice_headers SET {field_name} = ?, updated_at = ? WHERE group_id = ?",
-                (raw_val, now, group_id),
-            )
-        pipeline._validate_in_conn(conn, group_id)
-        row = conn.execute("SELECT * FROM critical_field_evidence WHERE id = ?", (existing["id"],)).fetchone()
-    return _serialize_evidence(row)
+        revision = request.headers.get("if-match")
+        if revision and revision != f'"{row["id"]}:{row["updated_at"]}"':
+            raise HTTPException(409, "Evidence changed. Refresh and check the photo again.")
+        value = (correction if correction is not None else row["raw_value"] or "").strip()
+        if not value:
+            raise HTTPException(400, "Enter the exact printed value before confirming.")
+        normalized = normalize_identifier_for_search(value)
+        if field_name == "invoice_date":
+            normalized = parse_date_preserve_raw(value)["normalized"]
+        _save_header(conn, group_id, {field_name: value}, user["username"], now)
+        conn.execute("""UPDATE critical_field_evidence SET raw_value=?, normalized_value=?, corrected_value=?,
+                     corrected_by=?, corrected_at=?, confirmed=1, confirmed_by=?, confirmed_at=?, status='verified',
+                     ambiguity_reason=NULL, updated_at=? WHERE id=?""",
+                     (value, normalized, value, user["username"], now, user["username"], now, now, row["id"]))
+        conn.execute("""DELETE FROM validation_issues WHERE group_id=? AND field=?
+                        AND code IN ('OCR_AI_CONFLICT','OCR_HEADER_REVIEW')""", (group_id, field_name))
+        conn.execute("UPDATE invoice_groups SET updated_at=? WHERE id=?", (now,group_id))
+        return _serialize_evidence(conn.execute("SELECT * FROM critical_field_evidence WHERE id=?", (row["id"],)).fetchone())
 
 
 @app.get("/api/crops/{crop_id}")
-def serve_crop_route(crop_id: str, _user: dict[str, str] = Depends(require_user)) -> FileResponse:
+def serve_crop_route(crop_id: str, _user: dict[str, str] = Depends(scan_user)) -> FileResponse:
     with db.get_conn() as conn:
         row = conn.execute("SELECT crop_path FROM critical_field_evidence WHERE id = ?", (crop_id,)).fetchone()
     if not row or not row["crop_path"]:

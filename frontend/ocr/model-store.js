@@ -14,6 +14,13 @@ function openDb() {
       return;
     }
     const req = indexedDB.open(DB_NAME, DB_VERSION);
+    let abandoned = false;
+    const fail = err => {
+      abandoned = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+    const timer = setTimeout(() => fail(Error('Opening device storage timed out. Close other tabs and retry.')), 15000);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_MODELS)) {
@@ -23,8 +30,14 @@ function openDb() {
         db.createObjectStore(STORE_META, { keyPath: 'key' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Failed to open OCR model database.'));
+    req.onblocked = () => fail(new Error('Close other MediFlow tabs and retry OCR setup.'));
+    req.onsuccess = () => {
+      clearTimeout(timer);
+      if (abandoned) return req.result.close();
+      req.result.onversionchange = () => req.result.close();
+      resolve(req.result);
+    };
+    req.onerror = () => fail(req.error || new Error('Failed to open OCR model database.'));
   });
 }
 
@@ -32,26 +45,28 @@ function idbGet(db, storeName, key) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readonly');
     const req = tx.objectStore(storeName).get(key);
-    req.onsuccess = () => resolve(req.result || null);
-    req.onerror = () => reject(req.error || new Error('IndexedDB read failed.'));
+    const timer = setTimeout(() => reject(Error('Reading stored OCR models timed out.')), 15000);
+    tx.oncomplete = () => { clearTimeout(timer); resolve(req.result || null); };
+    tx.onabort = () => { clearTimeout(timer); reject(tx.error || Error('IndexedDB read failed.')); };
   });
 }
 
-function idbPut(db, storeName, value) {
+function commit(db, write) {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).put(value);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('IndexedDB write failed.'));
-  });
-}
-
-function idbClear(db, storeName) {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).clear();
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('IndexedDB clear failed.'));
+    const tx = db.transaction([STORE_MODELS, STORE_META], 'readwrite');
+    const timer = setTimeout(() => {
+      try { tx.abort(); } catch { /* Already committed */ }
+      reject(Error('Saving OCR models timed out. Check device storage.'));
+    }, 30000);
+    tx.oncomplete = () => { clearTimeout(timer); resolve(); };
+    tx.onabort = () => { clearTimeout(timer); reject(tx.error || Error('Device storage transaction aborted.')); };
+    try {
+      write(tx.objectStore(STORE_MODELS), tx.objectStore(STORE_META));
+    } catch (err) {
+      clearTimeout(timer);
+      tx.abort();
+      reject(err);
+    }
   });
 }
 
@@ -67,7 +82,11 @@ export async function estimateStorage() {
   if (!navigator.storage || !navigator.storage.estimate) {
     return { supported: false, quota: null, usage: null, available: null };
   }
-  const est = await navigator.storage.estimate();
+  let timer;
+  const est = await Promise.race([
+    navigator.storage.estimate().catch(() => ({})),
+    new Promise(resolve => { timer = setTimeout(() => resolve({}), 3000); }),
+  ]).finally(() => clearTimeout(timer));
   const quota = typeof est.quota === 'number' ? est.quota : null;
   const usage = typeof est.usage === 'number' ? est.usage : null;
   const available = quota !== null && usage !== null ? Math.max(0, quota - usage) : null;
@@ -112,13 +131,14 @@ export async function getInstalledStatus() {
       det.bytes?.byteLength === MODEL_ASSETS[0].size &&
       rec.bytes?.byteLength === MODEL_ASSETS[1].size;
     const updateAvailable =
+      !Array.isArray(manifestRec.value?.assets) || manifestRec.value.assets.length !== MODEL_ASSETS.length ||
       manifestRec.value?.modelVersion !== MODEL_MANIFEST.modelVersion ||
       manifestRec.value?.assets?.some((a, i) => a.sha256 !== MODEL_ASSETS[i]?.sha256);
 
     return {
-      installed: sizeOk,
-      corrupted: !sizeOk,
-      reason: sizeOk ? null : 'Stored model file sizes do not match manifest.',
+      installed: sizeOk && !updateAvailable,
+      corrupted: !sizeOk || Boolean(updateAvailable),
+      reason: updateAvailable ? 'A new OCR model is required.' : sizeOk ? null : 'Stored model file sizes do not match manifest.',
       manifest: MODEL_MANIFEST,
       installedManifest: manifestRec.value || null,
       storedBytes,
@@ -143,7 +163,8 @@ export async function getInstalledStatus() {
   }
 }
 
-export async function verifyStoredModels() {
+async function readVerifiedModels() {
+  const bytes = {};
   const db = await openDb();
   try {
     for (const asset of MODEL_ASSETS) {
@@ -155,11 +176,12 @@ export async function verifyStoredModels() {
         return { valid: false, reason: `Size mismatch for ${asset.name}.` };
       }
       const actualHash = await sha256Hex(record.bytes);
+      bytes[asset.id] = record.bytes;
       if (actualHash !== asset.sha256) {
         return { valid: false, reason: `Checksum mismatch for ${asset.name}. Reinstall required.` };
       }
     }
-    return { valid: true, reason: null };
+    return { valid: true, reason: null, bytes };
   } finally {
     db.close();
   }
@@ -175,10 +197,20 @@ export async function downloadAndInstallModels({ onProgress, signal } = {}) {
     );
   }
 
-  await requestPersistentStorage();
+  if (!globalThis.crypto?.subtle) throw new Error('Open MediFlow over HTTPS or localhost for device OCR.');
+  void requestPersistentStorage();
 
   const db = await openDb();
   let downloadedTotal = 0;
+  const records = [];
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal.reason);
+  signal?.addEventListener('abort', cancel, { once: true });
+  let timer;
+  function resetDeadline() {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(new Error('Model transfer stalled. Check your connection and retry.')), 45000);
+  }
   try {
     for (const asset of MODEL_ASSETS) {
       onProgress?.({
@@ -190,13 +222,15 @@ export async function downloadAndInstallModels({ onProgress, signal } = {}) {
         percent: Math.round((downloadedTotal / TOTAL_MODEL_BYTES) * 100),
       });
 
-      const resp = await fetch(asset.url, { method: 'GET', mode: 'cors', signal });
+      signal?.throwIfAborted();
+      resetDeadline();
+      const resp = await fetch(asset.url, { mode: 'cors', signal: controller.signal });
       if (!resp.ok) {
         throw new Error(`Failed to download ${asset.name} (HTTP ${resp.status}).`);
       }
 
-      const contentLenHeader = Number(resp.headers.get('content-length') || 0);
-      const expectedSize = contentLenHeader > 0 ? contentLenHeader : asset.size;
+      // Content-Length may refer to compressed bytes.
+      const expectedSize = asset.size;
       const out = new Uint8Array(expectedSize);
       let offset = 0;
 
@@ -205,6 +239,7 @@ export async function downloadAndInstallModels({ onProgress, signal } = {}) {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          resetDeadline();
           if (offset + value.byteLength > out.byteLength) {
             throw new Error(`Downloaded ${asset.name} exceeded expected size.`);
           }
@@ -222,10 +257,11 @@ export async function downloadAndInstallModels({ onProgress, signal } = {}) {
         }
       } else {
         const buf = new Uint8Array(await resp.arrayBuffer());
-        out.set(buf.subarray(0, expectedSize), 0);
+        out.set(buf);
         offset = buf.byteLength;
       }
 
+      clearTimeout(timer);
       const finalBytes = offset === out.byteLength ? out : out.slice(0, offset);
       if (finalBytes.byteLength !== asset.size) {
         throw new Error(
@@ -247,7 +283,7 @@ export async function downloadAndInstallModels({ onProgress, signal } = {}) {
         throw new Error(`Checksum verification failed for ${asset.name}. Please retry.`);
       }
 
-      await idbPut(db, STORE_MODELS, {
+      records.push({
         id: asset.id,
         name: asset.name,
         url: asset.url,
@@ -260,9 +296,12 @@ export async function downloadAndInstallModels({ onProgress, signal } = {}) {
       downloadedTotal += finalBytes.byteLength;
     }
 
-    await idbPut(db, STORE_META, {
-      key: META_MANIFEST_KEY,
-      value: { ...MODEL_MANIFEST, installedAt: new Date().toISOString() },
+    signal?.throwIfAborted();
+    onProgress?.({ phase:'saving', percent:99 });
+    await commit(db, (models, meta) => {
+      records.forEach(record => models.put(record));
+      meta.put({key: META_MANIFEST_KEY, value: { ...MODEL_MANIFEST, installedAt: new Date().toISOString() }});
+      meta.delete(META_INIT_KEY);
     });
 
     onProgress?.({
@@ -271,34 +310,31 @@ export async function downloadAndInstallModels({ onProgress, signal } = {}) {
       totalBytes: TOTAL_MODEL_BYTES,
       percent: 100,
     });
+  } catch (err) {
+    throw controller.signal.reason || err;
   } finally {
+    clearTimeout(timer);
+    controller.abort();
+    signal?.removeEventListener('abort', cancel);
     db.close();
   }
 }
 
+export async function verifyStoredModels() {
+  const {valid, reason} = await readVerifiedModels();
+  return {valid, reason};
+}
+
 export async function loadModelBlobs() {
-  const check = await verifyStoredModels();
-  if (!check.valid) {
-    throw new Error(check.reason || 'Stored OCR models are invalid.');
-  }
-  const db = await openDb();
-  try {
-    const det = await idbGet(db, STORE_MODELS, 'det');
-    const rec = await idbGet(db, STORE_MODELS, 'rec');
-    return {
-      detBytes: det.bytes,
-      recBytes: rec.bytes,
-      manifest: MODEL_MANIFEST,
-    };
-  } finally {
-    db.close();
-  }
+  const check = await readVerifiedModels();
+  if (!check.valid) throw new Error(check.reason);
+  return { detBytes: check.bytes.det, recBytes: check.bytes.rec, manifest: MODEL_MANIFEST };
 }
 
 export async function recordLastInit(timestamp = new Date().toISOString()) {
   const db = await openDb();
   try {
-    await idbPut(db, STORE_META, { key: META_INIT_KEY, value: timestamp });
+    await commit(db, (_, meta) => meta.put({ key: META_INIT_KEY, value: timestamp }));
   } finally {
     db.close();
   }
@@ -307,8 +343,7 @@ export async function recordLastInit(timestamp = new Date().toISOString()) {
 export async function deleteInstalledModels() {
   const db = await openDb();
   try {
-    await idbClear(db, STORE_MODELS);
-    await idbClear(db, STORE_META);
+    await commit(db, (models, meta) => { models.clear(); meta.clear(); });
   } finally {
     db.close();
   }

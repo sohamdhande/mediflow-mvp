@@ -12,6 +12,14 @@ const state = {
   editingItemId: null, // null when adding a new item
   editingSupplierId: null,
   maxPages: 40,
+  maxFileBytes: 12 * 1024 * 1024,
+  maxTotalBytes: 180 * 1024 * 1024,
+  historyOffset: 0,
+  historySeq: 0,
+  processing: null,
+  uploading: false,
+  evidenceSeq: 0,
+  headerDrafts: new Map(),
   imagesPerRequest: 3,
   cameraStream: null,
   cameraFacing: 'environment',
@@ -129,7 +137,10 @@ async function apiFetch(url, options = {}, timeoutMs = 95000) {
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch {}
   if (!res.ok) {
-    throw new Error(data?.detail || text.trim() || `Request failed (HTTP ${res.status}).`);
+    const detail = Array.isArray(data?.detail) ? data.detail.map(e => e.msg).join(' ') : data?.detail;
+    const error = new Error(detail || text.trim() || `Request failed (HTTP ${res.status}).`);
+    error.status = res.status;
+    throw error;
   }
   return data;
 }
@@ -148,7 +159,7 @@ function navigate(view) {
   const titles = {scan: 'New scan', history: 'Scan history', suppliers: 'Supplier profiles', template: 'CSV templates'};
   $('crumbCurrent').textContent = titles[view] || 'Scanner';
   $('sidebar').classList.remove('open');
-  if (view === 'history') loadHistory();
+  if (view === 'history') loadHistory(0);
   if (view === 'suppliers') loadSuppliers();
   if (view === 'template') loadTemplates();
   window.scrollTo({top: 0, behavior: 'smooth'});
@@ -257,11 +268,13 @@ function stopCameraStream() {
 }
 
 function openNativeCamera() {
+  if (state.uploading || $('capturePhotoBtn').disabled) return;
   if (state.photos.length >= state.maxPages) return toast(`Maximum ${state.maxPages} pages per session.`);
   $('cameraInput').click();
 }
 
 async function openCameraViewfinder() {
+  if (state.uploading) return;
   if (state.photos.length >= state.maxPages) return toast(`Maximum ${state.maxPages} pages per session.`);
   if (!navigator.mediaDevices?.getUserMedia) return openNativeCamera();
   stopCameraStream();
@@ -274,6 +287,7 @@ async function openCameraViewfinder() {
       },
       audio: false,
     });
+    if (state.uploading) { stream.getTracks().forEach(t=>t.stop()); return; }
     const track = stream.getVideoTracks()[0];
     // Ask hardware camera for continuous autofocus, exposure & white balance when supported.
     if (track?.getCapabilities && track?.applyConstraints) {
@@ -316,6 +330,7 @@ async function focusCameraAt(event) {
 }
 
 async function captureFromViewfinder() {
+  if (state.uploading || $('capturePhotoBtn').disabled) return;
   if (state.photos.length >= state.maxPages) return toast(`Maximum ${state.maxPages} pages.`);
   const video = $('cameraVideo');
   const track = state.cameraStream?.getVideoTracks?.()[0];
@@ -325,7 +340,13 @@ async function captureFromViewfinder() {
   flash.classList.remove('active'); void flash.offsetWidth; flash.classList.add('active');
 
   const pushBlob = (blob, label) => {
-    if (!blob) return;
+    if (state.uploading) return;
+    if (!blob) return toast('Capture failed. Try again or choose a photo.');
+    if (blob.type && !['image/jpeg','image/png','image/webp'].includes(blob.type)) {
+      return toast('This camera format is unsupported. Choose a JPG, PNG or WEBP photo.');
+    }
+    const error = queueError([...state.photos.map(p => p.file), blob]);
+    if (error) return toast(error);
     const n = state.photos.length + 1;
     state.photos.push({file: new File([blob], `invoice-page-${n}.jpg`, {type: blob.type || 'image/jpeg'}), url: URL.createObjectURL(blob)});
     renderPhotos();
@@ -349,7 +370,7 @@ async function captureFromViewfinder() {
     }
 
     // 2. Fallback: highest-resolution video frame at JPEG quality 0.95 (no blurry 0.90 compression).
-    if (!video.videoWidth) return;
+    if (!video.videoWidth) return toast('Wait until the camera preview is ready.');
     const canvas = document.createElement('canvas');
     canvas.width = video.videoWidth;
     canvas.height = video.videoHeight;
@@ -367,7 +388,16 @@ async function captureFromViewfinder() {
 
 // --- Upload Queue ---
 
+function queueError(files) {
+  if (files.length > state.maxPages) return `Maximum ${state.maxPages} pages.`;
+  const bad = files.find(f => !f.size || f.size > state.maxFileBytes);
+  if (bad) return `${bad.name || 'Photo'} must be nonempty and at most ${formatBytes(state.maxFileBytes)}.`;
+  if (files.reduce((sum,f) => sum + f.size, 0) > state.maxTotalBytes) return `Upload limit is ${formatBytes(state.maxTotalBytes)} per scan.`;
+  return null;
+}
+
 function addPhotos(files) {
+  if (state.uploading) return toast('Wait for this scan to finish.');
   const incoming = [...files];
   const accepted = incoming.filter((f) => ['image/jpeg','image/png','image/webp'].includes(f.type) || /\.(jpe?g|png|webp)$/i.test(f.name || ''));
   if (accepted.length !== incoming.length) toast('Only JPG, PNG and WEBP photographs are supported.');
@@ -375,14 +405,15 @@ function addPhotos(files) {
     accepted.sort((a, b) => (a.webkitRelativePath || a.name || '').localeCompare(b.webkitRelativePath || b.name || '', undefined, {numeric: true, sensitivity: 'base'}));
   }
   let added = 0;
+  let warning = accepted.length !== incoming.length ? 'Unsupported photos skipped.' : '';
   for (const file of accepted) {
-    if (state.photos.length >= state.maxPages) { toast(`Maximum ${state.maxPages} pages per session.`); break; }
-    if (file.size > 12 * 1024 * 1024) { toast(`${file.name} exceeds 12 MB.`); continue; }
+    const error = queueError([...state.photos.map(p => p.file), file]);
+    if (error) { warning = error; continue; }
     state.photos.push({file, url: URL.createObjectURL(file)});
     added += 1;
   }
   renderPhotos();
-  if (added > 0) toast(`Added ${added} page${added === 1 ? '' : 's'}.`);
+  if (added || warning) toast(`Added ${added} page${added === 1 ? '' : 's'}. ${warning}`);
 }
 
 function renderPhotos() {
@@ -392,15 +423,16 @@ function renderPhotos() {
     <div class="photo-card">
       <img src="${p.url}" alt="Page ${i+1}">
       <div class="photo-controls">
-        <button class="move-photo" data-move-photo="${i}" data-direction="-1" ${i === 0 ? 'disabled' : ''}>↑</button>
-        <button class="move-photo" data-move-photo="${i}" data-direction="1" ${i === count-1 ? 'disabled' : ''}>↓</button>
-        <button class="remove-photo" data-remove-photo="${i}">×</button>
+        <button class="move-photo" aria-label="Move page ${i+1} earlier" data-move-photo="${i}" data-direction="-1" ${i === 0 ? 'disabled' : ''}>↑</button>
+        <button class="move-photo" aria-label="Move page ${i+1} later" data-move-photo="${i}" data-direction="1" ${i === count-1 ? 'disabled' : ''}>↓</button>
+        <button class="remove-photo" aria-label="Remove page ${i+1}" data-remove-photo="${i}">×</button>
       </div>
       <div class="photo-label">Page ${i+1} · ${escapeHtml(p.file.name)}</div>
     </div>`).join('');
-  $('clearPhotos').disabled = count === 0;
-  $('extractBtn').disabled = state.uploading || count === 0;
-  $('uploadOnlyBtn').disabled = state.uploading || count === 0;
+  $('clearPhotos').disabled = count === 0 || state.uploading;
+  $('photoList').inert = state.uploading;
+  $('extractBtn').disabled = Boolean(state.processing) || state.uploading || ocrInstalling || count === 0;
+  $('uploadOnlyBtn').disabled = Boolean(state.processing) || state.uploading || ocrInstalling || count === 0;
   $('extractHint').textContent = count ? `${count} photo${count === 1 ? '' : 's'} queued. Invoices from different suppliers will be separated automatically.` : 'Upload at least one photograph to begin.';
   $('step1').classList.toggle('done', count > 0 || Boolean(state.session));
 }
@@ -408,6 +440,7 @@ function renderPhotos() {
 // --- On-Device PaddleOCR Module (lazy-loaded) ---
 let paddleMod = null;
 let ocrInstalling = false;
+let setupController = null;
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -440,7 +473,9 @@ function renderOcrStatus(status, errMsg = null) {
   if (!status) {
     badge.className = 'ocr-badge err';
     badge.textContent = 'Unavailable';
-    dlBtn.hidden = true;
+    dlBtn.hidden = false;
+    dlBtn.textContent = 'Reload OCR module';
+    desc.textContent = 'Server scanning remains available.';
     if (retryInitBtn) retryInitBtn.hidden = true;
     chkBtn.hidden = true;
     reBtn.hidden = true;
@@ -458,7 +493,15 @@ function renderOcrStatus(status, errMsg = null) {
       badge.textContent = 'OCR ready';
       desc.textContent = status.updateAvailable
         ? 'A newer OCR model version is available. Click Reinstall to update.'
-        : 'PaddleOCR is initialized and running locally in your browser Web Worker.';
+        : 'Local recognition passed its test. Photos still upload for AI processing.';
+    } else if (status.state === 'prediction_failed') {
+      badge.className = 'ocr-badge err';
+      badge.textContent = 'Page recognition failed';
+      desc.textContent = 'Check the photo or retry local OCR. Models are still installed.';
+    } else if (initFailed && status.state !== 'init_failed') {
+      badge.className = 'ocr-badge warn';
+      badge.textContent = 'Models installed';
+      desc.textContent = 'Check the message below. Verify the stored files or reinstall if verification fails.';
     } else if (initFailed) {
       badge.className = 'ocr-badge err';
       badge.textContent = 'Initialization failed';
@@ -483,10 +526,10 @@ function renderOcrStatus(status, errMsg = null) {
     badge.textContent = status.corrupted ? 'Repair needed' : 'Not downloaded';
     desc.textContent = status.reason
       ? `${status.reason} Download (${totalMb}) to store locally on this device.`
-      : `Optional download (${totalMb}) stored on this device. Runs OCR locally without server PaddleOCR.`;
+      : `Models use ${totalMb} on this device. First startup loads an additional 22 MB of runtime files before compression. Scans still upload photos for AI processing.`;
     meta.hidden = true;
     dlBtn.hidden = false;
-    dlBtn.textContent = displayErr ? `Retry download (${totalMb})` : `Download OCR engine (${totalMb})`;
+    dlBtn.textContent = displayErr ? `Retry download (${totalMb})` : `Download models (${totalMb})`;
     if (retryInitBtn) retryInitBtn.hidden = true;
     chkBtn.hidden = true;
     reBtn.hidden = true;
@@ -494,122 +537,77 @@ function renderOcrStatus(status, errMsg = null) {
   }
 }
 
-async function handleRetryInitOcr() {
-  if (ocrInstalling) return;
-  ocrInstalling = true;
-  const retryInitBtn = $('ocrRetryInitBtn');
-  const badge = $('ocrEngineBadge');
-  const wrap = $('ocrProgressWrap');
-  const fill = $('ocrProgressFill');
-  const text = $('ocrProgressText');
-  if (retryInitBtn) retryInitBtn.disabled = true;
-  $('ocrEngineError').hidden = true;
-  wrap.hidden = false;
-  fill.style.width = '100%';
-  try {
-    const mod = await loadPaddleModule();
-    badge.className = 'ocr-badge warn';
-    badge.textContent = 'Verifying models';
-    text.textContent = 'Verifying SHA-256 of stored models…';
-    await mod.ensureWorkerInitialized({
-      onProgress: (p) => {
-        if (p.phase === 'verifying') {
-          badge.className = 'ocr-badge warn';
-          badge.textContent = 'Verifying models';
-          text.textContent = 'Verifying SHA-256 of stored models…';
-        } else if (p.phase === 'initializing') {
-          badge.className = 'ocr-badge warn';
-          badge.textContent = 'Initializing OCR';
-          text.textContent = p.detail || 'Initializing WebAssembly OCR engine…';
-        }
-      },
-    });
-    wrap.hidden = true;
-    renderOcrStatus(await mod.getOcrEngineStatus());
-    toast('PaddleOCR initialized and ready for local scanning.', 4000);
-  } catch (err) {
-    wrap.hidden = true;
-    let status = null;
-    try { status = await (await loadPaddleModule()).getOcrEngineStatus(); } catch {}
-    renderOcrStatus(status, err.message || 'Initialization failed.');
-    toast(`OCR initialization failed: ${err.message}`, 6000);
-  } finally {
-    if (retryInitBtn) retryInitBtn.disabled = false;
-    ocrInstalling = false;
-  }
+function lockSetup(busy) {
+  ocrInstalling = busy;
+  document.querySelectorAll('.ocr-actions button:not(#ocrCancelBtn)').forEach(btn => {btn.disabled = busy || state.uploading;});
+  $('ocrCancelBtn').hidden = !busy || !setupController;
+  renderPhotos();
 }
 
 async function refreshOcrStatus() {
-  if (!$('ocrEngineCard')) return;
   try {
     const mod = await loadPaddleModule();
-    renderOcrStatus(await mod.getOcrEngineStatus());
+    const status = await mod.getOcrEngineStatus();
+    if (!ocrInstalling) renderOcrStatus(status);
   } catch (err) {
-    renderOcrStatus(null, `On-device OCR unavailable in this browser: ${err.message}`);
+    renderOcrStatus(null, `OCR module unavailable. Check the connection and sign-in, or ask the server administrator to build the OCR assets. ${err.message}`);
   }
 }
 
-async function handleInstallOcr() {
-  if (ocrInstalling) return;
-  ocrInstalling = true;
+async function setupOcr(action) {
+  if (ocrInstalling || state.uploading) return;
+  if (action === 'delete' && !confirm('Delete downloaded models from this device? Scanning will use server OCR.')) return;
+  if (!paddleMod && $('ocrDownloadBtn').textContent === 'Reload OCR module') {
+    if (state.photos.length || state.headerDrafts.size) return toast('Save your edits and photos before reloading the page.');
+    location.reload();
+    return;
+  }
+  setupController = new AbortController();
+  const {signal} = setupController;
+  $('ocrCancelBtn').disabled = !['install','retry'].includes(action);
+  lockSetup(true);
   const wrap = $('ocrProgressWrap');
-  const fill = $('ocrProgressFill');
+  const badge = $('ocrEngineBadge');
   const text = $('ocrProgressText');
-  const dlBtn = $('ocrDownloadBtn');
-  const reBtn = $('ocrReinstallBtn');
-  dlBtn.disabled = true;
-  reBtn.disabled = true;
+  const fill = $('ocrProgressFill');
   wrap.hidden = false;
-  fill.style.width = '0%';
-  text.textContent = 'Starting download…';
   $('ocrEngineError').hidden = true;
-  try {
-    const mod = await loadPaddleModule();
-    const status = await mod.installOcrEngine({
-      onProgress: (p) => {
-        const pct = Math.max(0, Math.min(100, Number(p.percent || 0)));
-        const badge = $('ocrEngineBadge');
-        fill.style.width = `${pct}%`;
-        if (p.phase === 'downloading') {
-          if (badge) { badge.className = 'ocr-badge warn'; badge.textContent = 'Downloading'; }
-          text.textContent = `Downloading ${p.assetName || 'model'} — ${formatBytes(p.loadedBytes)} / ${formatBytes(p.totalBytes)} (${pct}%)`;
-        } else if (p.phase === 'verifying') {
-          if (badge) { badge.className = 'ocr-badge warn'; badge.textContent = 'Verifying models'; }
-          text.textContent = `Verifying SHA-256 for ${p.assetName || 'model'}… (${pct}%)`;
-        } else if (p.phase === 'initializing') {
-          if (badge) { badge.className = 'ocr-badge warn'; badge.textContent = 'Initializing OCR'; }
-          text.textContent = 'Initializing WebAssembly OCR engine…';
-        } else if (p.phase === 'installed') {
-          if (badge) { badge.className = 'ocr-badge warn'; badge.textContent = 'Models installed'; }
-          text.textContent = 'Download complete (100%)';
-        }
-      },
-    });
-    wrap.hidden = true;
-    renderOcrStatus(status);
-    toast('PaddleOCR downloaded and ready for local scanning.', 4000);
-  } catch (err) {
-    wrap.hidden = true;
-    let status = null;
-    try { status = await (await loadPaddleModule()).getOcrEngineStatus(); } catch {}
-    renderOcrStatus(status, err.message || 'Download failed.');
-    toast(`OCR download failed: ${err.message}`, 6000);
-  } finally {
-    dlBtn.disabled = false;
-    reBtn.disabled = false;
-    ocrInstalling = false;
+  let phase = action === 'install' ? 'downloading' : action;
+  const labels = {downloading:'Downloading models', verifying:'Verifying models', saving:'Saving models', installed:'Models saved',
+    initializing:'Starting OCR', delete:'Removing models', verify:'Checking models', retry:'Starting OCR'};
+  function onProgress(p) {
+    phase = p.phase;
+    badge.className = 'ocr-badge warn';
+    badge.textContent = labels[phase];
+    const transfer = phase === 'downloading';
+    wrap.classList.toggle('starting', phase === 'initializing');
+    fill.style.width = `${p.percent || 0}%`;
+    text.textContent = transfer && p.totalBytes
+      ? `${p.assetName} · ${formatBytes(p.loadedBytes)} of ${formatBytes(p.totalBytes)} (${p.percent}%)`
+      : p.detail || labels[phase] + '…';
   }
-}
-
-async function handleDeleteOcr() {
-  if (!confirm('Delete downloaded PaddleOCR models from this device?')) return;
+  onProgress({phase, percent:0});
   try {
     const mod = await loadPaddleModule();
-    const status = await mod.removeOcrEngine();
-    renderOcrStatus(status);
-    toast('On-device OCR models deleted.');
+    signal.throwIfAborted();
+    if (action === 'install') await mod.installOcrEngine({onProgress, signal});
+    if (action === 'retry') await mod.ensureWorkerInitialized({onProgress, signal});
+    if (action === 'delete') await mod.removeOcrEngine();
+    if (action === 'verify') {
+      const check = await mod.verifyStoredModels();
+      if (!check.valid) throw Error(check.reason);
+    }
+    renderOcrStatus(await mod.getOcrEngineStatus());
+    toast(action === 'delete' ? 'Models removed.' : action === 'verify' ? 'Stored model checksums match.' : 'Local OCR passed its recognition test.');
   } catch (err) {
-    toast(err.message);
+    const status = await paddleMod?.getOcrEngineStatus().catch(() => null);
+    const message = signal.aborted ? 'Setup cancelled.' : `${labels[phase]} failed. ${err.message}`;
+    renderOcrStatus(status, message);
+    toast(message, 6000);
+  } finally {
+    wrap.hidden = true;
+    setupController = null;
+    lockSetup(false);
   }
 }
 
@@ -621,37 +619,77 @@ function setBusy(busy, label = 'Processing…') {
   $('extractBtn').innerHTML = busy ? `<span class="spinner"></span> ${escapeHtml(label)}` : `<span>✦</span> Scan invoices <span>→</span>`;
 }
 
-async function uploadSession(autoProcess) {
-  if (state.uploading || !state.photos.length) return;
-  state.uploading = true;
-  const queue = [...state.photos];
+function lockQueue(busy) {
+  state.uploading = busy;
+  $('useServerOcr').disabled = busy;
+  for (const id of ['cameraBtn','galleryBtn','folderBtn','mobileQuickScan','cameraStatusPill']) $(id).disabled = busy;
+  lockSetup(false);
+  setBusy(busy);
+}
+
+async function processSavedScan(sid, mode = 'scan', report = '') {
+  if (state.processing) return;
+  state.processing = sid;
+  renderSessionDashboard();
+  const section = $('scanReport');
+  const update = text => {
+    if (state.session?.id === sid) section.textContent = [report, text].filter(Boolean).join(' ');
+  };
   try {
-    // Step A: Run local on-device PaddleOCR page-by-page BEFORE backend starts classification/extraction.
-    let localOcrResults = null;
+    update('Scan saved. Preparing pages…');
+    if (mode !== 'follow') {
+      await apiFetch(`/api/sessions/${sid}/process?mode=${mode}`, {method:'POST'});
+    }
+    for (;;) {
+      const job = await apiFetch(`/api/sessions/${sid}/progress`);
+      if (job.status !== 'running') {
+        const fresh = await apiFetch(`/api/sessions/${sid}`);
+        if (state.session?.id === sid) openSession(fresh);
+        if (job.error) throw Error(job.error);
+        const summary = fresh.status === 'partial' ? 'Some batches need a retry.' :
+          mode === 'group' ? 'Grouping complete.' : 'Processing complete. Check the invoice against the source.';
+        update(summary);
+        toast(summary);
+        break;
+      }
+      update(({classifying:'Grouping invoices…',processing:'Extracting items…',completed:'Checking OCR evidence…'})[job.stage] || 'Processing photos…');
+      await new Promise(resolve => setTimeout(resolve, 1200));
+    }
+  } catch (err) {
+    update(`${err.message} The upload is saved. Reopen it from history to check progress.`);
+    toast(err.message, 6000);
+  } finally {
+    state.processing = null;
+    renderSessionDashboard();
+  }
+}
+
+async function uploadSession(autoProcess) {
+  if (state.uploading || state.processing || ocrInstalling || !state.photos.length) return;
+  const queue = [...state.photos];
+  const files = queue.map(p=>p.file);
+  const error = queueError(files);
+  if (error) return toast(error);
+  lockQueue(true);
+  let report = '';
+  try {
+    let results = null;
     try {
-      const mod = await loadPaddleModule();
-      const ocrStatus = await mod.getOcrEngineStatus();
-      if (ocrStatus.installed) {
-        setBusy(true, 'Running on-device OCR…');
-        localOcrResults = await mod.runLocalOcrOnQueue(
-          queue.map((p) => p.file),
-          {
-            onPageProgress: ({ current, total }) => {
-              setBusy(true, `On-device OCR ${current}/${total}…`);
-            },
-          }
-        );
+      const mod = $('useServerOcr').checked ? null : await loadPaddleModule();
+      if (mod && (await mod.getOcrEngineStatus()).installed) {
+        setBusy(true, 'Starting local OCR…');
+        results = await mod.runLocalOcrOnQueue(files, {
+          onPageProgress: ({current,total}) => setBusy(true, `Local OCR ${current}/${total}…`),
+        });
         renderOcrStatus(await mod.getOcrEngineStatus());
       }
-    } catch (ocrErr) {
-      localOcrResults = null;
-      toast(`On-device OCR skipped (${ocrErr.message}). Falling back to server OCR.`, 5000);
+    } catch (err) {
+      report = `Device OCR unavailable. ${err.message} `;
+      await refreshOcrStatus();
     }
-
-    // Step B: Always upload with auto_process=false so client OCR can be persisted before pipeline starts.
     setBusy(true, 'Uploading photos…');
     const form = new FormData();
-    queue.forEach((p, idx) => form.append('files', p.file, p.file.name || `page-${idx+1}.jpg`));
+    files.forEach((file, i) => form.append('files', file, file.name || `page-${i+1}.jpg`));
     form.append('auto_process', 'false');
     const signature = JSON.stringify(queue.map(p => p.url));
     if (state.uploadSignature !== signature) {
@@ -659,44 +697,51 @@ async function uploadSession(autoProcess) {
       state.uploadKey = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     }
     form.append('idempotency_key', state.uploadKey);
-
-    let fresh = await apiFetch('/api/sessions', {method: 'POST', body: form});
-
-    // Step C: Persist client-side PaddleOCR results BEFORE calling classify/extract.
-    if (Array.isArray(localOcrResults) && localOcrResults.length > 0) {
-      setBusy(true, 'Saving OCR results…');
-      await apiFetch(`/api/sessions/${fresh.id}/ocr-results`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({results: localOcrResults}),
-      });
-    }
-
-    // Step D: Continue classification & extraction.
-    if (['uploaded', 'failed'].includes(fresh.status)) {
-      setBusy(true, 'Grouping invoices…');
-      fresh = await apiFetch(`/api/sessions/${fresh.id}/classify`, {method: 'POST'});
-    }
-    if (autoProcess && fresh.status === 'grouped') {
-      setBusy(true, 'Extracting medicines…');
-      fresh = await apiFetch(`/api/sessions/${fresh.id}/extract`, {method: 'POST'});
-    }
-    queue.forEach((p) => URL.revokeObjectURL(p.url));
-    state.photos = state.photos.filter(p => !queue.includes(p));
+    const fresh = await apiFetch('/api/sessions', {method:'POST',body:form}, 600000);
+    queue.forEach(p=>URL.revokeObjectURL(p.url));
+    $('useServerOcr').checked = false;
+    state.photos = [];
     state.uploadSignature = null;
-    renderPhotos();
     openSession(fresh);
-    if (fresh.status === 'partial') return toast('Some batches failed. Review the errors and retry only failed batches.', 6000);
-    toast(`Detected ${fresh.groups.filter(g => !g.is_non_invoice).length} invoice group(s) across ${fresh.photo_count} pages.`, 5000);
+    let saved = 0;
+    if (results?.length && !fresh.groups.length) {
+      setBusy(true, 'Saving OCR results…');
+      try {
+        const receipt = await apiFetch(`/api/sessions/${fresh.id}/ocr-results`, {
+          method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify({results}),
+        });
+        saved = receipt.saved;
+      } catch (err) {
+        if ([401,403,409].includes(err.status)) {
+          $('scanReport').textContent = `Saved scan paused. ${err.message} Check the pages before resuming.`;
+          throw err;
+        }
+        report += 'Local results could not be saved. ';
+      }
+    }
+    report += `Local OCR saved for ${saved}/${files.length} pages. `;
+    if (saved < files.length) report += 'Remaining invoice pages will use server OCR if available.';
+    if (!fresh.groups.length || (autoProcess && ['grouped','partial'].includes(fresh.status))) {
+      setBusy(true, 'Processing saved scan…');
+      await processSavedScan(fresh.id, autoProcess ? 'scan' : 'group', report);
+    } else {
+      $('scanReport').textContent = 'Opened the existing scan.';
+    }
   } catch (err) {
     toast(err.message, 6500);
   } finally {
-    state.uploading = false;
-    setBusy(false);
+    lockQueue(false);
+    if (state.session) renderSessionDashboard();
   }
 }
 
 function openSession(session) {
+  if (state.session?.id !== session.id) {
+    state.selectedGroupId = state.selectedPhotoId = null;
+    state.evidenceSeq++;
+    $('step4').classList.remove('done');
+    $('scanReport').textContent = '';
+  }
   state.session = session;
   $('sessionDashboard').hidden = false;
   $('step1').classList.add('done');
@@ -722,8 +767,14 @@ function renderSessionDashboard() {
   $('sessionTitle').textContent = s.title || `Scan session ${s.id}`;
   $('sessionMeta').textContent = `Status: ${s.status} · Created by ${s.created_by} · ${s.created_at}`;
   const groups = s.groups || [];
-  $('reclassifySessionBtn').hidden = groups.length > 0 || s.status === 'classifying';
-  $('extractAllPendingBtn').disabled = !groups.some(g => g.batches?.some(b => ['pending', 'failed'].includes(b.status)));
+  const busy = Boolean(state.processing || state.uploading);
+  $('reclassifySessionBtn').hidden = busy || groups.length > 0 || s.status === 'classifying';
+  $('resumeScanBtn').hidden = busy || groups.length > 0;
+  $('newGroupBtn').disabled = busy || !groups.length || ['processing','classifying'].includes(s.status);
+  $('extractBtn').disabled = busy || ocrInstalling || !state.photos.length;
+  $('uploadOnlyBtn').disabled = $('extractBtn').disabled;
+  $('reviewSection').inert = state.processing === s.id;
+  $('extractAllPendingBtn').disabled = busy || !groups.some(g => g.batches?.some(b => ['pending', 'failed'].includes(b.status)));
   const invGroups = groups.filter((g) => !g.is_non_invoice);
   const failedBatches = groups.reduce((acc, g) => acc + (g.counts?.failed_batches || 0), 0);
 
@@ -780,7 +831,14 @@ function selectGroup(groupId) {
 function renderSelectedGroup() {
   const g = getSelectedGroup();
   if (!g) return;
-  const h = g.header || {};
+  const h = {...g.header, ...state.headerDrafts.get(g.id)};
+  const ocr = g.ocr_summary;
+  const engines = [...new Set(Object.values(ocr?.engines_used || {}))].join(', ');
+  $('ocrCoverage').textContent = ocr
+    ? `OCR read ${ocr.pages_scanned}/${ocr.total_pages} invoice pages · ${ocr.bypassed_server_ocr} local · ${ocr.pages_scanned-ocr.bypassed_server_ocr} server.` +
+      (engines ? ` Engines used · ${engines}.` : '') +
+      (ocr.pages_scanned < ocr.total_pages ? ' Check unread pages manually.' : '')
+    : 'No current OCR check for these pages.';
   $('reviewGroupTitle').textContent = h.supplier_name ? `${h.supplier_name}${h.invoice_number ? ' · ' + h.invoice_number : ''}` : g.label;
   $('reviewGroupMeta').textContent = `${g.grouping_reason || ''} ${g.grouping_confidence != null ? `· Grouping confidence: ${Math.round(g.grouping_confidence * 100)}%` : ''}`;
   $('groupStatusTag').textContent = g.status;
@@ -809,7 +867,7 @@ function renderSelectedGroup() {
 
   // Header form
   $('headerFields').innerHTML = HEADER_FIELDS.map(([key, label]) => `
-    <div class="field"><label>${escapeHtml(label)}</label><input data-header-field="${key}" value="${escapeHtml(h[key] ?? '')}" placeholder="Not detected"></div>
+    <div class="field"><label for="header-${key}">${escapeHtml(label)}</label><input id="header-${key}" data-header-field="${key}" value="${escapeHtml(h[key] ?? '')}" placeholder="Not detected"></div>
   `).join('');
 
   // Validation issues
@@ -820,7 +878,7 @@ function renderSelectedGroup() {
       <span class="tag ${iss.severity === 'error' ? 'tag-red' : 'tag-amber'}">${iss.severity}</span>
       <span class="issue-msg">${escapeHtml(iss.message)}</span>
       ${iss.item_id || HEADER_FIELDS.some(([field]) => field === iss.field) ? `<button type="button" class="row-edit" data-edit-issue="${iss.id}">Edit</button>` : ''}
-      ${['INVALID_NUMBER', 'EMPTY_EXPORT_QUANTITY'].includes(iss.code) ? '' : iss.acknowledged ? '<span class="muted small">Confirmed</span>' : `<button class="button button-secondary button-sm" data-ack-issue="${iss.id}" type="button">Confirm</button>`}
+      ${iss.code === 'OCR_AI_CONFLICT' ? `<button type="button" class="button button-secondary button-sm" data-review-field="${escapeHtml(iss.field)}">Compare values</button>` : ['INVALID_NUMBER', 'EMPTY_EXPORT_QUANTITY'].includes(iss.code) ? '' : iss.acknowledged ? '<span class="muted small">Confirmed</span>' : `<button class="button button-secondary button-sm" data-ack-issue="${iss.id}" type="button">Confirm</button>`}
     </div>
   `).join('');
 
@@ -847,27 +905,48 @@ function renderSelectedGroup() {
   const tplSelect = $('groupTemplateSelect');
   tplSelect.innerHTML = state.templates.map((t) => `<option value="${t.id}" ${t.id === g.template_id ? 'selected' : ''}>${escapeHtml(t.name)}</option>`).join('');
 
-  const canExport = g.status === 'approved' || g.status === 'exported';
+  $('archiveLinks').innerHTML = (g.exports || []).map(ex =>
+    `<a href="/api/exports/${ex.id}/download" download>${escapeHtml(ex.filename)} · ${escapeHtml(ex.created_at)}</a>`).join('');
+  const canExport = ['approved','exported'].includes(g.status) && !openIssues.length;
   $('exportReadyText').textContent = canExport ? 'Approved and ready to export' : openIssues.length ? 'Correct or confirm each open issue against the photo before approval' : 'Review and approve before exporting';
   $('exportBtn').disabled = !canExport;
   $('approveGroupBtn').disabled = canExport || openIssues.length > 0 || g.is_non_invoice || !g.items?.length ||
     g.status === 'cancelled' || batches.some(b => b.status !== 'succeeded');
   $('approveGroupBtn').textContent = canExport ? '✓ Approved' : '✓ Approve';
+  guardDraft(g);
   loadGroupEvidence(g.id);
+}
+
+function guardDraft(g) {
+  const dirty = state.headerDrafts.has(g.id);
+  $('saveHeaderBtn').disabled = !dirty;
+  $('saveHeaderBtn').textContent = dirty ? 'Save changes' : 'Save header';
+  $('discardHeader').hidden = !dirty;
+  $('previewExportBtn').disabled = dirty;
+  $('verifyEvidenceBtn').disabled = dirty;
+  $('evidenceList').inert = dirty;
+  if (dirty) {
+    $('exportReadyText').textContent = 'Save or discard header edits before review and export.';
+    $('exportBtn').disabled = true;
+    $('approveGroupBtn').disabled = true;
+  }
 }
 
 async function loadGroupEvidence(groupId) {
   const listEl = $('evidenceList');
-  if (!listEl || !groupId) return;
+  if (!listEl || !groupId || groupId !== state.selectedGroupId) return;
+  const seq = ++state.evidenceSeq;
+  listEl.textContent = 'Loading evidence…';
   try {
     const data = await apiFetch(`/api/groups/${groupId}/evidence`);
+    if (seq !== state.evidenceSeq || groupId !== state.selectedGroupId) return;
     const rows = data.evidence || [];
     if (!rows.length) {
       listEl.innerHTML = '<div class="muted small">Click <strong>Verify with OCR</strong> to cross-check invoice number, GSTINs &amp; dates with image crops.</div>';
       return;
     }
     listEl.innerHTML = rows.map((ev) => `
-      <div class="evidence-row ${escapeHtml(ev.status)}">
+      <div class="evidence-row ${escapeHtml(ev.status)}" data-field="${escapeHtml(ev.field_name)}" data-group="${groupId}" data-version="${escapeHtml(ev.id + ':' + ev.updated_at)}">
         <div class="evidence-top">
           <strong class="evidence-label">${escapeHtml(ev.field_name.replaceAll('_', ' '))}</strong>
           <span class="tag ${statusTagClass(ev.status)}">${escapeHtml(ev.status)}</span>
@@ -881,11 +960,15 @@ async function loadGroupEvidence(groupId) {
         ${ev.crop_url ? `<div class="evidence-crop"><img src="${escapeHtml(ev.crop_url)}" alt="${escapeHtml(ev.field_name)} crop"></div>` : ''}
         <div class="evidence-actions">
           <button class="button button-secondary button-sm" data-edit-evidence="${escapeHtml(ev.field_name)}" data-current-val="${escapeHtml(ev.raw_value || '')}" type="button">Edit</button>
-          ${ev.confirmed ? '<span class="muted small">✓ Confirmed</span>' : `<button class="button button-primary button-sm" data-confirm-evidence="${escapeHtml(ev.field_name)}" type="button">Confirm</button>`}
+          ${!ev.confirmed && getSelectedGroup()?.header?.[ev.field_name] && getSelectedGroup().header[ev.field_name] !== ev.raw_value ?
+            `<button class="button button-secondary button-sm" data-keep-evidence="${escapeHtml(ev.field_name)}" type="button">Keep header · ${escapeHtml(getSelectedGroup().header[ev.field_name])}</button>` : ''}
+          ${ev.confirmed ? '<span class="muted small">✓ Confirmed</span>' : !ev.raw_value ? '' : `<button class="button button-primary button-sm" data-confirm-evidence="${escapeHtml(ev.field_name)}" type="button">Use displayed value</button>`}
         </div>
       </div>
     `).join('');
-  } catch {}
+  } catch (err) {
+    if (seq === state.evidenceSeq) listEl.textContent = 'Unable to load evidence. ' + err.message;
+  }
 }
 
 function renderPhotoViewer(g) {
@@ -926,7 +1009,11 @@ function renderPhotoViewer(g) {
 
 async function refreshSessionAndGroup(groupId = state.selectedGroupId) {
   if (!state.session) return;
+  const previous = state.selectedGroupId;
+  const seq = state.refreshSeq = (state.refreshSeq || 0) + 1;
   const fresh = await apiFetch(`/api/sessions/${state.session.id}`);
+  if (fresh.id !== state.session?.id || seq !== state.refreshSeq) return;
+  if (previous !== state.selectedGroupId) groupId = state.selectedGroupId;
   state.session = fresh;
   if (groupId && fresh.groups.some((g) => g.id === groupId)) state.selectedGroupId = groupId;
   else state.selectedGroupId = fresh.groups[0]?.id || null;
@@ -942,7 +1029,7 @@ function openItemEditor(itemId = null) {
   const item = itemId ? (g?.items || []).find((i) => i.id === itemId) : {};
   $('itemModalTitle').textContent = itemId ? (item?.item_name || 'Edit medicine item') : 'Add medicine item';
   $('itemModalFields').innerHTML = ITEM_FIELDS.map(([key, label]) => `
-    <div class="field"><label>${escapeHtml(label)}</label><input data-item-field="${key}" value="${escapeHtml(item?.[key] ?? '')}" placeholder="Not detected"></div>
+    <div class="field"><label for="item-${key}">${escapeHtml(label)}</label><input id="item-${key}" data-item-field="${key}" value="${escapeHtml(item?.[key] ?? '')}" placeholder="Not detected"></div>
   `).join('');
   const source = g?.pages?.find(page => page.id === item?.source_photo_id);
   $('editItemPhoto').hidden = !source;
@@ -977,10 +1064,17 @@ async function saveItemEditor() {
 
 // --- History ---
 
-async function loadHistory() {
+async function loadHistory(offset = state.historyOffset) {
+  const seq = ++state.historySeq;
   try {
-    const data = await apiFetch('/api/sessions');
+    const data = await apiFetch(`/api/sessions?limit=50&offset=${offset}`);
+    if (seq !== state.historySeq) return;
     const sessions = data.sessions || [];
+    if (!sessions.length && offset) return loadHistory(Math.max(0, offset-50));
+    state.historyOffset = offset;
+    $('historyRange').textContent = sessions.length ? `Scans ${offset+1}–${offset+sessions.length}` : '';
+    $('prevHistory').hidden = !offset;
+    $('nextHistory').hidden = !data.has_more;
     if (!sessions.length) {
       $('historyList').innerHTML = '<div class="muted small" style="padding:20px">No scan sessions saved yet. Upload an invoice to get started.</div>';
       return;
@@ -989,7 +1083,7 @@ async function loadHistory() {
       <div class="history-item">
         <div>
           <div class="history-title">${escapeHtml(s.title || s.id)} <span class="tag ${statusTagClass(s.status)}">${escapeHtml(s.status)}</span></div>
-          <div class="muted small">${s.photo_count} photos · ${(s.groups || []).length} group(s) · ${s.created_by} · ${s.created_at}</div>
+          <div class="muted small">${s.photo_count} photos · ${(s.groups || []).length} group(s) · ${escapeHtml(s.created_by)} · ${escapeHtml(s.created_at)}</div>
         </div>
         <div class="action-btn-group">
           <button class="button button-primary button-sm" data-open-session="${s.id}" type="button">Open</button>
@@ -1119,6 +1213,7 @@ async function loadCurrentUser() {
   try {
     const data = await apiFetch('/api/auth/me');
     const u = data.user || {};
+    document.querySelectorAll('[data-admin]').forEach(el => {el.hidden = u.role !== 'admin';});
     const label = u.name || u.username || 'MF';
     $('userAvatar').textContent = label.split(/\s+/).filter(Boolean).map((w) => w[0]).join('').slice(0, 2).toUpperCase() || 'MF';
     $('userAvatar').title = `${label} (${u.role || 'operator'})`;
@@ -1130,14 +1225,18 @@ async function checkHealth() {
   try {
     const data = await apiFetch('/api/health');
     state.maxPages = Number(data.max_session_photos || data.max_invoice_pages || 40);
+    state.maxFileBytes = data.max_file_bytes || state.maxFileBytes;
+    state.maxTotalBytes = data.max_total_upload_bytes || state.maxTotalBytes;
     state.imagesPerRequest = Number(data.images_per_request || 3);
     renderPhotos();
     $('aiStatus').classList.toggle('online', Boolean(data.ai_configured));
-    const modelLabel = {nvidia: 'Nemotron Omni', zai: 'GLM-4.6V-Flash', groq: 'Groq', openai: 'OpenAI'}[data.ai_provider];
+    const modelLabel = {gemini:'Gemini', nvidia: 'Nemotron Omni', zai: 'GLM-4.6V-Flash', groq: 'Groq', openai: 'OpenAI'}[data.ai_provider] || data.ai_provider || 'AI';
     $('aiStatus').title = data.ai_configured ? data.model : 'AI not configured';
     $('aiStatus').innerHTML = `<span class="status-dot"></span><span>${data.ai_configured ? escapeHtml(modelLabel) : 'AI not configured'}</span>`;
+    $('storageNotice').hidden = !data.temporary_storage;
     const trial = data.ai_provider === 'nvidia';
     $('apiNotice').hidden = Boolean(data.ai_configured) && !trial;
+    if (!data.ai_configured) $('apiNotice').textContent = data.error || `Ask the server administrator to configure ${modelLabel}.`;
     if (trial) {
       $('apiNotice').textContent = (data.ai_configured ? '' : 'Set NVIDIA_API_KEY on the server. ') +
         'NVIDIA trial for synthetic invoices only. Do not upload real financial, personal or confidential data.';
@@ -1173,6 +1272,7 @@ function wireEvents() {
   $('galleryInput').addEventListener('change', (e) => { addPhotos(e.target.files); e.target.value = ''; });
   $('folderInput')?.addEventListener('change', (e) => { addPhotos(e.target.files); e.target.value = ''; });
   $('photoList').addEventListener('click', (e) => {
+    if (state.uploading) return;
     const move = e.target.closest('[data-move-photo]');
     if (move) {
       const i = Number(move.dataset.movePhoto), n = i + Number(move.dataset.direction);
@@ -1182,33 +1282,23 @@ function wireEvents() {
     const rm = e.target.closest('[data-remove-photo]');
     if (rm) { const i = Number(rm.dataset.removePhoto); URL.revokeObjectURL(state.photos[i].url); state.photos.splice(i, 1); renderPhotos(); }
   });
-  $('clearPhotos').addEventListener('click', () => { state.photos.forEach((p) => URL.revokeObjectURL(p.url)); state.photos = []; renderPhotos(); });
+  $('clearPhotos').addEventListener('click', () => { if (state.uploading) return; state.photos.forEach((p) => URL.revokeObjectURL(p.url)); state.photos = []; renderPhotos(); });
   $('dropZone').addEventListener('dragover', (e) => { e.preventDefault(); $('dropZone').classList.add('dragging'); });
   $('dropZone').addEventListener('dragleave', () => $('dropZone').classList.remove('dragging'));
   $('dropZone').addEventListener('drop', (e) => { e.preventDefault(); $('dropZone').classList.remove('dragging'); addPhotos(e.dataTransfer.files); });
 
   $('extractBtn').addEventListener('click', () => uploadSession(true));
   $('uploadOnlyBtn').addEventListener('click', () => uploadSession(false));
-  $('ocrDownloadBtn')?.addEventListener('click', handleInstallOcr);
-  $('ocrRetryInitBtn')?.addEventListener('click', handleRetryInitOcr);
-  $('ocrReinstallBtn')?.addEventListener('click', handleInstallOcr);
-  $('ocrDeleteBtn')?.addEventListener('click', handleDeleteOcr);
-  $('ocrCheckUpdateBtn')?.addEventListener('click', async () => {
-    await refreshOcrStatus();
-    toast('Checked OCR model version.');
-  });
+  for (const [id, action] of Object.entries({ocrDownloadBtn:'install', ocrRetryInitBtn:'retry',
+      ocrReinstallBtn:'install', ocrDeleteBtn:'delete', ocrCheckUpdateBtn:'verify'})) {
+    $(id).addEventListener('click', () => setupOcr(action));
+  }
+  $('ocrCancelBtn').addEventListener('click', () => setupController?.abort());
 
   // Session actions
-  $('reclassifySessionBtn').addEventListener('click', async () => {
-    if (!state.session) return;
-    toast('Re-running page classification and grouping…');
-    try { openSession(await apiFetch(`/api/sessions/${state.session.id}/classify`, {method: 'POST'})); } catch (err) { toast(err.message); }
-  });
-  $('extractAllPendingBtn').addEventListener('click', async () => {
-    if (!state.session) return;
-    toast('Extracting all pending/failed batches…');
-    try { openSession(await apiFetch(`/api/sessions/${state.session.id}/extract`, {method: 'POST'})); toast(state.session.status === 'partial' ? 'Some batches failed. Review the errors.' : 'Batch extraction complete.'); } catch (err) { toast(err.message); }
-  });
+  $('reclassifySessionBtn').addEventListener('click', () => processSavedScan(state.session.id, 'group'));
+  $('resumeScanBtn').addEventListener('click', () => processSavedScan(state.session.id));
+  $('extractAllPendingBtn').addEventListener('click', () => processSavedScan(state.session.id));
   $('newGroupBtn').addEventListener('click', async () => {
     if (!state.session) return;
     const label = window.prompt('Name for the new invoice group:', 'Manual invoice group');
@@ -1221,6 +1311,8 @@ function wireEvents() {
   $('groupsGrid').addEventListener('click', async (e) => {
     const mergeBtn = e.target.closest('[data-merge-from]');
     if (mergeBtn) {
+      if (state.processing) return toast('Wait until processing finishes.');
+      if (state.headerDrafts.has(mergeBtn.dataset.mergeFrom)) return toast('Save or discard the header edits before merging.');
       e.stopPropagation();
       const srcId = mergeBtn.dataset.mergeFrom;
       const others = (state.session?.groups || []).filter((g) => g.id !== srcId);
@@ -1244,7 +1336,7 @@ function wireEvents() {
     const btn = e.target.closest('[data-retry-batch]'); if (!btn) return;
     btn.disabled = true; btn.textContent = 'Retrying…';
     try {
-      const {result} = await apiFetch(`/api/batches/${btn.dataset.retryBatch}/retry`, {method: 'POST'});
+      const {result} = await apiFetch(`/api/batches/${btn.dataset.retryBatch}/retry`, {method: 'POST'}, 600000);
       await refreshSessionAndGroup();
       toast(result.status === 'succeeded' ? 'Batch completed.' : (result.error || 'Batch cancelled.'));
     } catch (err) {
@@ -1279,18 +1371,45 @@ function wireEvents() {
     try {
       await apiFetch(`/api/groups/${g.id}/pages/${state.selectedPhotoId}`, {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({role: $('pageRoleSelect').value})});
       await refreshSessionAndGroup(g.id); toast('Page role updated.');
-    } catch (err) { toast(err.message); }
+    } catch (err) { renderPhotoViewer(getSelectedGroup()); toast(err.message); }
+  });
+  $('headerFields').addEventListener('input', e => {
+    const g = getSelectedGroup();
+    const field = e.target.dataset.headerField;
+    if (!g || !field) return;
+    const draft = state.headerDrafts.get(g.id) || {};
+    draft[field] = e.target.value;
+    state.headerDrafts.set(g.id, draft);
+    guardDraft(g);
+  });
+  $('discardHeader').addEventListener('click', () => {
+    state.headerDrafts.delete(state.selectedGroupId);
+    renderSelectedGroup();
   });
   $('saveHeaderBtn').addEventListener('click', async () => {
     const g = getSelectedGroup(); if (!g) return;
-    const payload = {};
-    document.querySelectorAll('[data-header-field]').forEach((el) => { payload[el.dataset.headerField] = el.value.trim() || null; });
+    const draft = state.headerDrafts.get(g.id);
+    if (!draft) return toast('No header changes to save.');
+    const payload = Object.fromEntries(Object.entries(draft).map(([key,value])=>[key,value.trim() || null]));
+    $('headerFields').inert = true;
     try {
-      await apiFetch(`/api/groups/${g.id}/header`, {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
-      await refreshSessionAndGroup(g.id); toast('Header saved & revalidated.');
+      await apiFetch(`/api/groups/${g.id}/header`, {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+      state.headerDrafts.delete(g.id);
+      await refreshSessionAndGroup();
+      toast('Header saved and revalidated.');
     } catch (err) { toast(err.message); }
+    finally { $('headerFields').inert = false; }
   });
   $('warningList').addEventListener('click', async (e) => {
+    const compare = e.target.closest('[data-review-field]');
+    if (compare) {
+      if (state.headerDrafts.has(state.selectedGroupId)) return toast('Save or discard the header changes first.');
+      const row = [...$('evidenceList').querySelectorAll('[data-field]')].find(r => r.dataset.field === compare.dataset.reviewField);
+      if (!row) return toast('Wait for the evidence or run Verify with OCR again.');
+      row.scrollIntoView({block:'center'});
+      row.querySelector('button')?.focus({preventScroll:true});
+      return;
+    }
     const edit = e.target.closest('[data-edit-issue]');
     if (edit) {
       const issue = getSelectedGroup()?.issues.find(i => i.id === edit.dataset.editIssue);
@@ -1312,35 +1431,37 @@ function wireEvents() {
     const g = getSelectedGroup(); if (!g) return;
     const btn = $('verifyEvidenceBtn'); btn.disabled = true; btn.textContent = 'Running OCR…';
     try {
-      await apiFetch(`/api/groups/${g.id}/evidence/verify`, {method: 'POST'});
-      await loadGroupEvidence(g.id);
-      toast('OCR critical-field verification complete.');
+      const {ocr_summary:summary} = await apiFetch(`/api/groups/${g.id}/evidence/verify`, {method:'POST'}, 600000);
+      if (g.id !== state.selectedGroupId) return;
+      await refreshSessionAndGroup();
+      const message = summary.pages_scanned
+        ? `${summary.pages_scanned} pages read · ${summary.bypassed_server_ocr} local · ${summary.pages_scanned-summary.bypassed_server_ocr} server. ${summary.conflicts+summary.row_conflicts+summary.extra_row_candidates} differences.`
+        : 'No readable text. Check the photo and server OCR availability.';
+      $('scanReport').textContent = message;
+      toast(message);
     } catch (err) { toast(err.message); }
-    finally { btn.disabled = false; btn.textContent = 'Verify with OCR'; }
+    finally { btn.disabled = state.headerDrafts.has(state.selectedGroupId); btn.textContent = 'Verify with OCR'; }
   });
-  $('evidenceList')?.addEventListener('click', async (e) => {
-    const g = getSelectedGroup(); if (!g) return;
-    const confirmBtn = e.target.closest('[data-confirm-evidence]');
-    if (confirmBtn) {
-      try {
-        await apiFetch(`/api/groups/${g.id}/evidence/${encodeURIComponent(confirmBtn.dataset.confirmEvidence)}/confirm`, {method: 'POST'});
-        await loadGroupEvidence(g.id);
-        toast('Field confirmed.');
-      } catch (err) { toast(err.message); }
-      return;
-    }
-    const editBtn = e.target.closest('[data-edit-evidence]');
-    if (editBtn) {
-      const next = window.prompt(`Exact printed value for ${editBtn.dataset.editEvidence.replaceAll('_', ' ')}:`, editBtn.dataset.currentVal || '');
-      if (next === null || !next.trim()) return;
-      try {
-        await apiFetch(`/api/groups/${g.id}/evidence/${encodeURIComponent(editBtn.dataset.editEvidence)}`, {
-          method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({raw_value: next.trim()}),
-        });
-        await refreshSessionAndGroup(g.id);
-        toast('Exact raw value saved (original OCR & AI candidates preserved).');
-      } catch (err) { toast(err.message); }
-    }
+  $('evidenceList').addEventListener('click', async (e) => {
+    const g = getSelectedGroup();
+    const row = e.target.closest('[data-version]');
+    const btn = e.target.closest('[data-confirm-evidence],[data-edit-evidence],[data-keep-evidence]');
+    if (!g || !row || !btn || row.dataset.group !== g.id || state.headerDrafts.has(g.id)) return;
+    const keep = btn.dataset.keepEvidence;
+    const field = keep || btn.dataset.editEvidence || btn.dataset.confirmEvidence;
+    const edit = Boolean(keep || btn.dataset.editEvidence);
+    const next = keep ? g.header[field] : edit ? window.prompt(`Exact printed ${field.replaceAll('_',' ')}`, btn.dataset.currentVal || '') : null;
+    if (edit && !next?.trim()) return;
+    btn.disabled = true;
+    try {
+      await apiFetch(`/api/groups/${g.id}/evidence/${encodeURIComponent(field)}${edit ? '' : '/confirm'}`, {
+        method:edit ? 'PATCH' : 'POST',
+        headers:{'Content-Type':'application/json','If-Match':`"${row.dataset.version}"`},
+        body:edit ? JSON.stringify({raw_value:next.trim()}) : undefined,
+      });
+      toast('Printed value saved to this invoice.');
+    } catch (err) { toast(err.message); }
+    finally { await refreshSessionAndGroup().catch(err=>toast(err.message)); }
   });
   $('itemRows').addEventListener('click', async (e) => {
     const pbtn = e.target.closest('[data-view-photo]');
@@ -1358,14 +1479,32 @@ function wireEvents() {
   $('saveItemEdit').addEventListener('click', saveItemEditor);
   $('itemModal').addEventListener('click', (e) => { if (e.target === $('itemModal')) closeItemEditor(); });
 
+  $('exportFormat').addEventListener('change', () => {
+    $('exportBtn').textContent = $('exportFormat').value === 'xlsx' ? 'Download Excel ↓' : 'Download CSV ↓';
+  });
   $('groupTemplateSelect').addEventListener('change', async () => {
     const g = getSelectedGroup(); if (!g) return;
-    try { await apiFetch(`/api/groups/${g.id}/template?template_id=${encodeURIComponent($('groupTemplateSelect').value)}`, {method: 'PATCH'}); await refreshSessionAndGroup(g.id); } catch (err) { toast(err.message); }
+    const select = $('groupTemplateSelect');
+    select.disabled = true;
+    try {
+      await apiFetch(`/api/groups/${g.id}/template?template_id=${encodeURIComponent(select.value)}`, {method:'PATCH'});
+      await refreshSessionAndGroup();
+    } catch (err) {
+      if (state.selectedGroupId === g.id) select.value = g.template_id;
+      toast(err.message);
+    } finally { select.disabled = false; }
   });
   $('previewExportBtn').addEventListener('click', async () => {
-    const g = getSelectedGroup(); if (!g) return;
+    const g = getSelectedGroup(); if (!g || state.headerDrafts.has(g.id)) return;
+    const format = $('exportFormat').value;
     try {
-      const data = await apiFetch(`/api/groups/${g.id}/preview-export`, {method: 'POST'});
+      const data = await apiFetch(`/api/groups/${g.id}/preview-export?format=${format}`, {method:'POST'});
+      if (state.selectedGroupId !== g.id || format !== $('exportFormat').value || state.headerDrafts.has(g.id)) return;
+      $('previewNote').textContent = !data.formula_like ? '' : ({
+        import: 'This file contains formula-like text. Import directly into MediVision. Avoid opening it in a spreadsheet.',
+        csv: 'An apostrophe protects formula-like text. Use exact CSV for direct imports.',
+        xlsx: 'Cells are stored as text.',
+      })[format];
       $('previewModalTitle').textContent = `${data.template_name} (${data.total_rows} rows)`;
       $('previewTableWrap').innerHTML = `<table class="review-table"><thead><tr>${data.headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead><tbody>${data.rows.map((r) => `<tr>${r.map((c) => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
       $('previewModal').hidden = false;
@@ -1384,36 +1523,74 @@ function wireEvents() {
     }
   });
   $('exportBtn').addEventListener('click', async () => {
-    const g = getSelectedGroup(); if (!g) return;
+    const g = getSelectedGroup(); if (!g || state.headerDrafts.has(g.id)) return;
+    const format = $('exportFormat').value;
+    if (format === 'import' && !window.confirm('Exact CSV preserves formula-like text. Use it only for direct import into MediVision. Continue?')) return;
+    const button = $('exportBtn');
+    button.disabled = true;
     try {
-      const res = await fetch(`/api/groups/${g.id}/export`, {method: 'POST'});
+      const res = await fetch(`/api/groups/${g.id}/export?format=${format}`, {method:'POST'});
+      if (res.status === 401) return window.location.replace('/login');
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
         throw new Error(d.detail || `Export failed (HTTP ${res.status}).`);
       }
       const blob = await res.blob();
-      const cd = res.headers.get('content-disposition') || '';
-      const match = cd.match(/filename="([^"]+)"/);
+      const match = (res.headers.get('content-disposition') || '').match(/filename="([^"]+)"/);
       const url = URL.createObjectURL(blob);
-      const a = document.createElement('a'); a.href = url; a.download = match ? match[1] : 'MediVision.csv';
-      document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
-      $('step4').classList.add('done');
-      await refreshSessionAndGroup(g.id);
-      toast('CSV exported and archived.');
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = match ? match[1] : 'MediVision.' + (format === 'xlsx' ? 'xlsx' : 'csv');
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      if (state.selectedGroupId === g.id) $('step4').classList.add('done');
+      toast('Export archived. Download started.');
     } catch (err) { toast(err.message, 5500); }
+    finally {
+      if (state.selectedGroupId === g.id) {
+        await refreshSessionAndGroup().catch(() => toast('Reopen this scan to check its archive.'));
+      }
+    }
   });
 
   // History
+  $('prevHistory').addEventListener('click', () => loadHistory(Math.max(0,state.historyOffset-50)));
+  $('nextHistory').addEventListener('click', () => loadHistory(state.historyOffset+50));
   $('historyList').addEventListener('click', async (e) => {
     const openBtn = e.target.closest('[data-open-session]');
     if (openBtn) {
-      try { const s = await apiFetch(`/api/sessions/${openBtn.dataset.openSession}`); navigate('scan'); openSession(s); } catch (err) { toast(err.message); }
+      if (state.uploading || state.processing) return toast('Wait for the active scan to finish.');
+      const id = openBtn.dataset.openSession;
+      const seq = ++state.historySeq;
+      try {
+        const job = await apiFetch(`/api/sessions/${id}/progress`);
+        const s = await apiFetch(`/api/sessions/${id}`);
+        if (seq !== state.historySeq || state.uploading || state.processing) return;
+        navigate('scan');
+        openSession(s);
+        if (job.status === 'running') await processSavedScan(id, 'follow');
+        else if (job.error) $('scanReport').textContent = job.error;
+      } catch (err) { toast(err.message); }
       return;
     }
-    const delBtn = e.target.closest('[data-delete-session]');
-    if (delBtn && window.confirm('Delete this scan session and its stored photos?')) {
-      try { await apiFetch(`/api/sessions/${delBtn.dataset.deleteSession}`, {method: 'DELETE'}); await loadHistory(); toast('Session deleted.'); } catch (err) { toast(err.message); }
-    }
+    const id = e.target.closest('[data-delete-session]')?.dataset.deleteSession;
+    if (!id || !window.confirm('Permanently delete this scan, photos, edits and archived exports?')) return;
+    try {
+      const saved = await apiFetch(`/api/sessions/${id}`);
+      await apiFetch(`/api/sessions/${id}`, {method:'DELETE'});
+      for (const group of saved.groups) state.headerDrafts.delete(group.id);
+      if (state.session?.id === id) {
+        state.session = state.selectedGroupId = state.selectedPhotoId = null;
+        state.evidenceSeq++;
+        $('sessionDashboard').hidden = $('reviewSection').hidden = true;
+        $('scanReport').textContent = '';
+        $('groupsGrid').innerHTML = $('archiveLinks').innerHTML = $('evidenceList').innerHTML = '';
+        for (const step of ['step1','step2','step3','step4']) $(step).classList.remove('done','current');
+        $('step1').classList.add('current');
+      }
+      await loadHistory();
+      toast('Session deleted.');
+    } catch (err) { toast(err.message); }
   });
 
   // Suppliers
@@ -1469,6 +1646,11 @@ function wireEvents() {
   $('autoMapBtn').addEventListener('click', () => toast('New templates are auto-mapped on upload. Adjust any column below and click Save.'));
 
   // PWA install & global shortcuts
+  window.addEventListener('beforeunload', event => {
+    if (!state.headerDrafts.size && !state.photos.length) return;
+    event.preventDefault();
+    event.returnValue = true;
+  });
   window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); state.deferredInstallPrompt = e; $('installPwaBtn').hidden = false; });
   $('installPwaBtn')?.addEventListener('click', async () => {
     if (!state.deferredInstallPrompt) return;
@@ -1501,7 +1683,7 @@ async function init() {
     const alreadyPrompted = sessionStorage.getItem('mediflow_camera_prompted') === '1';
     if (!alreadyPrompted && state.cameraPermission === 'prompt') showCameraPermissionModal();
   }
-  if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 
 document.addEventListener('DOMContentLoaded', init);

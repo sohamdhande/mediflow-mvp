@@ -72,22 +72,27 @@ def score_extraction(truth: dict[str, Any], extracted: dict[str, Any]) -> dict[s
     dup_count = 0
     batch_hits = 0
     expiry_hits = 0
+    hits = {k: 0 for k in ("invoice_quantity", "paid_quantity", "bonus_quantity", "net_amount")}
     for act in act_rows:
         act_name = (act.get("item_name_raw") or act.get("item_name") or "").strip().lower()
-        found_idx = None
-        for idx, exp in enumerate(exp_rows):
-            exp_name = (exp.get("item_name_raw") or exp.get("item_name") or "").strip().lower()
-            if act_name and exp_name and act_name == exp_name:
-                found_idx = idx
-                break
-        if found_idx is None:
+        def rank(exp):
+            return sum(bool(act.get(k) or act.get(k + "_raw")) and
+                       (act.get(k) or act.get(k + "_raw")) == (exp.get(k) or exp.get(k + "_raw"))
+                       for k in ("source_page", "row_number", "batch_number", "expiry_date"))
+        matches = [idx for idx, exp in enumerate(exp_rows) if act_name and act_name ==
+                   (exp.get("item_name_raw") or exp.get("item_name") or "").strip().lower()]
+        unused = [i for i in matches if i not in seen_exp]
+        if not unused:
+            dup_count += bool(matches)
             continue
-        if found_idx in seen_exp:
-            dup_count += 1
-            continue
+        found_idx = max(unused, key=lambda i: rank(exp_rows[i]))
         seen_exp.add(found_idx)
         matched += 1
         exp = exp_rows[found_idx]
+        for key in hits:
+            expected = exp.get(key + "_raw", exp.get(key))
+            if expected is not None and act.get(key + "_raw", act.get(key)) == expected:
+                hits[key] += 1
         if (act.get("batch_number_raw") or act.get("batch_number")) == (exp.get("batch_number_raw") or exp.get("batch_number")):
             batch_hits += 1
         if (act.get("expiry_date_raw") or act.get("expiry_date")) == (exp.get("expiry_date_raw") or exp.get("expiry_date")):
@@ -98,6 +103,9 @@ def score_extraction(truth: dict[str, Any], extracted: dict[str, Any]) -> dict[s
     missing_rows = max(0, len(exp_rows) - matched)
     return {
         "headers": header_scores,
+        "row_field_exact_hits": hits,
+        "invoice_total_exact": truth.get("header", {}).get("invoice_total") is not None and
+            truth["header"]["invoice_total"] == extracted.get("header", {}).get("invoice_total"),
         "rows_expected": len(exp_rows),
         "rows_extracted": len(act_rows),
         "rows_matched": matched,
@@ -135,3 +143,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

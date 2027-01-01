@@ -6,6 +6,7 @@ Never silently rewrite a raw identifier into a punctuation-stripped form.
 from __future__ import annotations
 
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -26,16 +27,6 @@ CONFUSABLE_GROUPS = (
     frozenset("Z2"),
     frozenset("G6"),
 )
-
-LABEL_PATTERNS: dict[str, re.Pattern[str]] = {
-    "invoice_number": re.compile(r"(?:tax\s*invoice|invoice|inv|bill)\s*(?:no\.?|number|#)\s*[:\-]?", re.IGNORECASE),
-    "invoice_date": re.compile(r"(?:invoice|inv|bill)\s*date\s*[:\-]?", re.IGNORECASE),
-    "supplier_gstin": re.compile(r"gst(?:in|\s*no\.?)?\s*[:\-]?", re.IGNORECASE),
-    "order_number": re.compile(r"(?:order|p\.?o\.?)\s*(?:no\.?|number)\s*[:\-]?", re.IGNORECASE),
-    "irn": re.compile(r"\birn\s*(?:no\.?)?\s*[:\-]?", re.IGNORECASE),
-    "eway_bill": re.compile(r"e[\-\s]?way\s*bill\s*(?:no\.?)?\s*[:\-]?", re.IGNORECASE),
-}
-
 
 def normalize_identifier_for_search(value: str | None) -> str:
     """
@@ -83,12 +74,23 @@ def parse_date_preserve_raw(value: str | None) -> dict[str, str | None]:
         return {"raw": None, "normalized": None, "ambiguous": None}
     raw = str(value).strip()
 
+    if re.fullmatch(r"\d{4}[-/]\d{2}[-/]\d{2}", raw):
+        try:
+            normalized = date.fromisoformat(raw.replace("/", "-")).isoformat()
+        except ValueError:
+            return {"raw": raw, "normalized": None, "ambiguous": f"Invalid calendar date '{raw}'."}
+        return {"raw": raw, "normalized": normalized, "ambiguous": None}
+
     # DD/MM/YYYY or DD-MM-YYYY or DD.MM.YYYY
     m = re.fullmatch(r"(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})", raw)
     if m:
         d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
         if 1 <= mo <= 12 and 1 <= d <= 31:
-            return {"raw": raw, "normalized": f"{y:04d}-{mo:02d}-{d:02d}", "ambiguous": None}
+            try:
+                normalized = date(y, mo, d).isoformat()
+            except ValueError:
+                return {"raw": raw, "normalized": None, "ambiguous": f"Invalid calendar date '{raw}'."}
+            return {"raw": raw, "normalized": normalized, "ambiguous": None}
         if 1 <= d <= 12 and 1 <= mo <= 31:
             return {"raw": raw, "normalized": None, "ambiguous": f"Ambiguous day/month order in '{raw}'."}
 
@@ -278,36 +280,8 @@ def find_labeled_field_bboxes(ocr_result: OcrPageResult) -> dict[str, dict[str, 
     Locate candidate critical fields and their bounding boxes using OCR line text & label patterns.
     Preserves exact printed punctuation (/, -, ., ,).
     """
-    found: dict[str, dict[str, Any]] = {}
-    for line in ocr_result.lines:
-        txt = line.text.strip()
-        if not txt:
-            continue
-        for field_name, pat in LABEL_PATTERNS.items():
-            if field_name in found:
-                continue
-            m = pat.search(txt)
-            if not m:
-                continue
-            tail = txt[m.end():].strip()
-            # Take the first non-empty token after the label (keeps '/', '-', '.', digits intact!).
-            token = tail.split()[0] if tail else ""
-            if not token:
-                continue
-            if field_name == "invoice_number" and not any(ch.isdigit() for ch in token):
-                continue
-            if field_name == "supplier_gstin":
-                cand = re.sub(r"[^A-Za-z0-9]", "", token).upper()
-                if len(cand) < 15:
-                    continue
-                token = cand[:15]
-            found[field_name] = {
-                "value": token,
-                "bbox": line.bbox,
-                "orig_bbox": line.orig_bbox,
-                "confidence": line.confidence,
-            }
-    return found
+    from backend.ocr.field_extractor import extract_labeled_fields
+    return extract_labeled_fields(ocr_result)
 
 
 def verify_critical_fields_for_photo(
@@ -338,3 +312,4 @@ def verify_critical_fields_for_photo(
             source_bbox=bbox,
         )
     return ocr_result, reconciled
+

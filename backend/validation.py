@@ -4,6 +4,7 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from backend.critical_fields import parse_date_preserve_raw
 from backend.dedup import flag_duplicate_items
 from backend.grouping import detect_missing_pages, norm_gstin, norm_invoice_no
 
@@ -185,6 +186,12 @@ def validate_group(
 
     if not (header.get("invoice_date") or "").strip():
         issues.append(_issue(code="MISSING_INVOICE_DATE", severity="review", category="invoice", field="invoice_date", message="Invoice date is missing."))
+
+    for field in ("invoice_date", "due_date"):
+        parsed = parse_date_preserve_raw(header.get(field))
+        if parsed["ambiguous"]:
+            issues.append(_issue(code="CHECK_INVOICE_DATE", severity="review", category="invoice", field=field,
+                                 message=f"Check {field.replace('_', ' ')}. {parsed['ambiguous']}"))
 
     if not (header.get("buyer_name") or "").strip():
         issues.append(_issue(code="MISSING_BUYER", severity="review", category="invoice", field="buyer_name", message="Buyer / customer name is missing."))

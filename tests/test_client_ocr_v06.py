@@ -274,6 +274,9 @@ def test_verify_evidence_reuses_client_ocr_and_preserves_corrections(tmp_path, m
     _login(client, "op1", "OpPass1!")
     # Submit client OCR at half resolution (400x600) for an 800x1200 image.
     payload = _sample_ocr_payload(sha, invoice_line="Invoice No.: ZIPU019157/29")
+    payload["results"][0].update(orig_width=800, orig_height=1200)
+    line = payload["results"][0]["lines"][0]
+    line.update(orig_bbox=[40, 60, 640, 110], orig_poly=[[x*2, y*2] for x,y in line["poly"]])
     assert client.post(
         f"/api/sessions/{ses_id}/ocr-results",
         json=payload,

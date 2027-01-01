@@ -176,7 +176,7 @@ def call_json_completion(
             choice = response.choices[0] if response.choices else None
             content = choice.message.content if choice and choice.message else None
             if getattr(choice, "finish_reason", None) == "length":
-                setting = {"zai": "ZAI_MAX_COMPLETION_TOKENS", "nvidia": "NVIDIA_MAX_COMPLETION_TOKENS"}.get(
+                setting = {"zai": "ZAI_MAX_COMPLETION_TOKENS", "nvidia": "NVIDIA_MAX_COMPLETION_TOKENS", "gemini": "GEMINI_MAX_COMPLETION_TOKENS"}.get(
                     cfg.get("provider"), "AI_MAX_COMPLETION_TOKENS"
                 )
                 raise AIExtractionError(f"Output truncated. Check {setting} and provider limits.", retryable=False, raw_text=content)

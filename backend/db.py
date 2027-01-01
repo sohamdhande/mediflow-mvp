@@ -15,7 +15,7 @@ from backend.grouping import norm_gstin, norm_invoice_no
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def new_id(prefix: str = "") -> str:
@@ -44,11 +44,29 @@ def get_db_path() -> Path:
     return Path(override).resolve() if override else config.DB_PATH
 
 
+class _Connection(sqlite3.Connection):
+    """Keep retired crop files until the write that invalidates them commits."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.retired_crops = []
+        self.new_crops = []
+
+
+def _remove_crops(paths):
+    for path in paths:
+        try:
+            if Path(path).parent.resolve() == (config.PHOTOS_DIR / "crops").resolve():
+                Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 @contextmanager
 def get_conn(*, write: bool = False) -> Iterator[sqlite3.Connection]:
     db_path = get_db_path()
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False)
+    conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False, factory=_Connection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA journal_mode = WAL;")
@@ -59,7 +77,10 @@ def get_conn(*, write: bool = False) -> Iterator[sqlite3.Connection]:
         conn.commit()
     except Exception:
         conn.rollback()
+        _remove_crops(conn.new_crops)
         raise
+    else:
+        _remove_crops(conn.retired_crops)
     finally:
         conn.close()
 
@@ -109,6 +130,56 @@ def init_db() -> None:
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 ("003_v03_critical_fields", utc_now()),
             )
+        # The visible header is authoritative. Flag historical disagreements for
+        # review before retiring stale export overrides. Preserve archived files.
+        if "004_header_sync" not in applied:
+            for field in ("invoice_number", "supplier_gstin", "buyer_gstin"):
+                for row in conn.execute(f"""SELECT group_id, {field}_raw AS old, {field} AS current
+                                        FROM invoice_headers WHERE {field}_raw IS NOT NULL
+                                        AND {field}_raw IS NOT {field}""").fetchall():
+                    gid = row["group_id"]
+                    conn.execute("UPDATE invoice_groups SET status='review' WHERE id=? AND status IN ('approved','exported')", (gid,))
+                    conn.execute("""INSERT INTO validation_issues
+                        (id,group_id,code,severity,category,field,message,acknowledged,created_at)
+                        VALUES (?,?,'OCR_HEADER_REVIEW','review','invoice',?,?,0,?)""",
+                        (new_id("iss"), gid, field, f"Check {field} against the photo. Previous export value was {row['old']!r}.", utc_now()))
+                    conn.execute(f"UPDATE invoice_headers SET {field}_raw={field} WHERE group_id=?", (gid,))
+            # Older versions could confirm the OCR value without updating
+            # the invoice or discard a conflict during ordinary validation.
+            from backend.critical_fields import normalize_identifier_for_search
+            for row in conn.execute("SELECT group_id,invoice_number,supplier_gstin FROM invoice_headers").fetchall():
+                conn.execute("UPDATE invoice_headers SET invoice_number_normalized=?, invoice_key=? WHERE group_id=?",
+                             (normalize_identifier_for_search(row["invoice_number"]) or None,
+                              invoice_key(row["supplier_gstin"], row["invoice_number"]), row["group_id"]))
+            for field in ("invoice_number", "supplier_gstin", "buyer_gstin", "invoice_date", "order_number", "irn"):
+                rows = conn.execute(f"""SELECT e.* FROM critical_field_evidence e
+                    JOIN invoice_headers h ON h.group_id=e.group_id WHERE e.item_id IS NULL AND e.field_name=?
+                    AND ((e.confirmed=1 AND e.raw_value IS NOT h.{field}) OR
+                         (e.confirmed=0 AND e.ocr_value IS NOT NULL AND e.vision_value IS NOT NULL
+                          AND e.ocr_value != e.vision_value))""", (field,)).fetchall()
+                for row in rows:
+                    gid = row["group_id"]
+                    now = utc_now()
+                    conn.execute("""UPDATE invoice_groups SET status='review',updated_at=?
+                        WHERE id=? AND status IN ('approved','exported')""", (now, gid))
+                    conn.execute("""UPDATE critical_field_evidence SET confirmed=0, confirmed_by=NULL, confirmed_at=NULL,
+                        status='review',updated_at=? WHERE id=?""", (now, row["id"]))
+                    conn.execute("""INSERT INTO validation_issues
+                        (id,group_id,code,severity,category,field,message,acknowledged,created_at)
+                        SELECT ?,?,'OCR_AI_CONFLICT','review','invoice',?,?,0,?
+                        WHERE NOT EXISTS (SELECT 1 FROM validation_issues
+                            WHERE group_id=? AND code='OCR_AI_CONFLICT' AND field=? AND acknowledged=0)""",
+                        (new_id("iss"), gid, field, f"Check the previous OCR result for {field} against the photo.",
+                         now, gid, field))
+            conn.execute("INSERT INTO schema_migrations VALUES ('004_header_sync', ?)", (utc_now(),))
+        conn.execute("""CREATE TABLE IF NOT EXISTS scan_jobs (
+            session_id TEXT PRIMARY KEY REFERENCES scan_sessions(id) ON DELETE CASCADE,
+            status TEXT NOT NULL, error TEXT, updated_at TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS ocr_runs (
+            group_id TEXT PRIMARY KEY REFERENCES invoice_groups(id) ON DELETE CASCADE,
+            summary_json TEXT NOT NULL
+        )""")
         _seed_default_template(conn)
 
 
@@ -286,6 +357,8 @@ def _load_group_detail(conn: sqlite3.Connection, grow: sqlite3.Row) -> dict[str,
     g["missing_pages"] = json_loads(g.pop("missing_pages_json", None), [])
     header_row = conn.execute("SELECT * FROM invoice_headers WHERE group_id = ?", (gid,)).fetchone()
     g["header"] = serialize_header(header_row)
+    run = conn.execute("SELECT summary_json FROM ocr_runs WHERE group_id=?", (gid,)).fetchone()
+    g["ocr_summary"] = json_loads(run[0], {}) if run else None
     pages = conn.execute(
         """
         SELECT ip.id AS invoice_page_id, ip.page_order, ip.printed_page_number,
@@ -358,11 +431,12 @@ def get_group_detail(group_id: str) -> dict[str, Any] | None:
         return _load_group_detail(conn, grow)
 
 
-def list_sessions(limit: int = 50) -> list[dict[str, Any]]:
+def list_sessions(limit: int = 50, *, offset: int = 0, owner: str | None = None) -> list[dict[str, Any]]:
     with get_conn() as conn:
         conn.execute("BEGIN")
         sessions = {r["id"]: dict(r, groups=[]) for r in conn.execute(
-            "SELECT * FROM scan_sessions ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)
+            """SELECT * FROM scan_sessions WHERE (? IS NULL OR created_by=?)
+               ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?""", (owner, owner, limit, offset)
         )}
         if sessions:
             placeholders = ",".join("?" for _ in sessions)

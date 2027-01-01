@@ -95,7 +95,8 @@ def _assign_word_to_band(word: OcrWord, bands: list[tuple[int, int, str]]) -> st
 def _is_new_row_start(line: OcrLine, bands: list[tuple[int, int, str]], table_left: int = 0) -> int | None:
     """Detect whether an OCR line starts a new medicine record (explicit serial number at table left)."""
     if not line.words:
-        return None
+        match = re.match(r"^(\d{1,3})\.?\s+\S+", line.text.strip())
+        return int(match[1]) if match and line.bbox[0] < max(160, table_left + 120) else None
     first = line.words[0]
     m = SERIAL_START_RE.match(first.text.strip())
     if not m:
@@ -180,7 +181,7 @@ def extract_table_rows_from_ocr(
         return []
 
     bands = detect_column_bands(header_region.lines) if header_region else []
-    table_left = header_region.bbox[0] if header_region else 0
+    table_left = header_region.bbox[0] if header_region else body_region.bbox[0]
     blocks: list[tuple[int | None, list[OcrLine]]] = []
     current_serial: int | None = None
     current_block: list[OcrLine] = []

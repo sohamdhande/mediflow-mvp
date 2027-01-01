@@ -27,7 +27,7 @@
       </nav>
       <div class="sidebar-bottom">
         <div class="side-note"><span class="dot"></span><span>Invoices, photos & exports are persisted locally in SQLite.</span></div>
-        <a class="text-button backup-link" href="/api/backup/db" download="mediflow_backup.db">↓ Download DB backup</a>
+        <a class="text-button backup-link" hidden data-admin href="/api/backup/db" download="mediflow_backup.db">↓ Download DB backup</a>
         <div class="version">MediFlow · v0.2</div>
       </div>
     </aside>
@@ -50,7 +50,7 @@
         <div class="page-heading simple-heading">
           <div>
             <h1>Scan bills</h1>
-            <p>Add photos, check extracted rows, and export CSV.</p>
+            <p>Add photos, check extracted rows, and export CSV or Excel.</p>
           </div>
         </div>
 
@@ -96,35 +96,38 @@
 
             <div class="action-row simple-action-row">
               <button class="button button-primary button-large scan-cta" id="extractBtn" type="button" disabled><span>✦</span> Scan invoices <span>→</span></button>
-              <div class="muted small" id="extractHint" hidden></div>
+              <div class="muted small" id="extractHint" role="status"></div>
             </div>
             <div class="card ocr-engine-card" id="ocrEngineCard">
               <div class="ocr-engine-head">
                 <div>
                   <h3>On-device OCR (PaddleOCR)</h3>
-                  <p class="ocr-engine-sub" id="ocrEngineDesc">Optional offline engine stored on this device. Falls back to server Tesseract when not installed.</p>
+                  <p class="ocr-engine-sub" id="ocrEngineDesc">Optional local recognition. Scanning still uploads photos for AI processing.</p>
                 </div>
-                <span class="ocr-badge" id="ocrEngineBadge">Checking…</span>
+                <span class="ocr-badge" id="ocrEngineBadge" role="status">Checking…</span>
               </div>
               <div class="ocr-progress-wrap" id="ocrProgressWrap" hidden>
                 <div class="ocr-progress-bar"><div class="ocr-progress-fill" id="ocrProgressFill" style="width:0%"></div></div>
-                <div class="ocr-progress-text" id="ocrProgressText">0%</div>
+                <div class="ocr-progress-text" id="ocrProgressText" role="status">0%</div>
               </div>
-              <div class="ocr-error" id="ocrEngineError" hidden></div>
+              <div class="ocr-error" id="ocrEngineError" role="alert" hidden></div>
               <div class="ocr-meta-grid" id="ocrEngineMeta" hidden>
                 <div><span class="ocr-meta-k">Model</span><span class="ocr-meta-v" id="ocrMetaVersion">—</span></div>
                 <div><span class="ocr-meta-k">Language</span><span class="ocr-meta-v" id="ocrMetaLang">—</span></div>
                 <div><span class="ocr-meta-k">Storage</span><span class="ocr-meta-v" id="ocrMetaStorage">—</span></div>
                 <div><span class="ocr-meta-k">Last ready</span><span class="ocr-meta-v" id="ocrMetaLastInit">—</span></div>
               </div>
+              <label class="small"><input type="checkbox" id="useServerOcr"> Skip device OCR for this scan</label>
               <div class="ocr-actions">
-                <button class="button button-secondary button-sm" id="ocrDownloadBtn" type="button">Download OCR engine (12.1 MB)</button>
+                <button class="button button-secondary button-sm" id="ocrCancelBtn" type="button" hidden>Cancel setup</button>
+                <button class="button button-secondary button-sm" id="ocrDownloadBtn" type="button">Download models (12.1 MB)</button>
                 <button class="button button-primary button-sm" id="ocrRetryInitBtn" type="button" hidden>Retry initialization</button>
-                <button class="button button-secondary button-sm" id="ocrCheckUpdateBtn" type="button" hidden>Check updates</button>
+                <button class="button button-secondary button-sm" id="ocrCheckUpdateBtn" type="button" hidden>Verify models</button>
                 <button class="button button-secondary button-sm" id="ocrReinstallBtn" type="button" hidden>Reinstall</button>
                 <button class="text-button danger-text" id="ocrDeleteBtn" type="button" hidden>Delete models</button>
               </div>
             </div>
+            <div class="notice notice-neutral" role="alert" id="storageNotice" hidden>Temporary storage. Scans and exports can disappear after a restart. Use sample data only.</div>
             <div class="notice notice-neutral" id="apiNotice" hidden>
               <strong>AI not connected.</strong> Set <code>GEMINI_API_KEY</code> in environment settings.
             </div>
@@ -138,8 +141,10 @@
               <div class="eyebrow">DETECTED INVOICES</div>
               <h2 id="sessionTitle">Scan session</h2>
               <p id="sessionMeta"></p>
+              <p class="muted small" id="scanReport" role="status"></p>
             </div>
             <div class="session-top-actions">
+              <button class="button button-primary button-sm" id="resumeScanBtn" type="button" hidden>Resume scan</button>
               <button class="button button-secondary button-sm" id="reclassifySessionBtn" type="button">↻ Re-run grouping</button>
               <button class="button button-secondary button-sm" id="newGroupBtn" type="button">＋ New group</button>
               <button class="button button-primary button-sm" id="extractAllPendingBtn" type="button">✦ Extract pending batches</button>
@@ -199,7 +204,7 @@
               <div class="card invoice-meta-card">
                 <div class="card-title-row">
                   <div><h3>Invoice header</h3><p>Edit values and save to re-run validation.</p></div>
-                  <button class="button button-secondary button-sm" id="saveHeaderBtn" type="button">Save header</button>
+                  <button class="text-button" id="discardHeader" type="button" hidden>Discard</button><button class="button button-secondary button-sm" id="saveHeaderBtn" type="button">Save header</button>
                 </div>
                 <div class="form-grid" id="headerFields"></div>
               </div>
@@ -214,6 +219,7 @@
                   <div><h3>Critical field verification</h3><p>Compare local OCR vs AI on exact printed separators.</p></div>
                   <button class="button button-secondary button-sm" id="verifyEvidenceBtn" type="button">Verify with OCR</button>
                 </div>
+                <div id="ocrCoverage" class="muted small" role="status"></div>
                 <div id="evidenceList" class="evidence-list"><div class="muted small">Click <strong>Verify with OCR</strong> to cross-check invoice number, GSTINs &amp; dates with cropped image evidence.</div></div>
               </div>
             </div>
@@ -234,15 +240,21 @@
             </div>
           </div>
 
+          <div id="archiveLinks" class="archive-links"></div>
           <div class="export-bar">
             <div>
               <strong id="exportReadyText">Review and approve before exporting</strong>
               <p id="exportSubText">Exports are blocked until failed batches are retried, missing pages resolved, and the invoice approved.</p>
             </div>
             <div class="export-actions">
-              <select id="groupTemplateSelect" class="mapping-select export-tpl-select"></select>
-              <button class="button button-secondary" id="previewExportBtn" type="button">Preview CSV</button>
+              <select id="groupTemplateSelect" aria-label="Invoice template" class="mapping-select export-tpl-select"></select>
+              <button class="button button-secondary" id="previewExportBtn" type="button">Preview all rows</button>
               <button class="button button-secondary" id="approveGroupBtn" type="button">✓ Approve</button>
+              <select id="exportFormat" class="mapping-select export-tpl-select" aria-label="Download format">
+                <option value="csv">CSV for spreadsheets</option>
+                <option value="xlsx">Excel workbook</option>
+                <option value="import">Exact MediVision CSV</option>
+              </select>
               <button class="button button-primary button-large" id="exportBtn" type="button">Download CSV ↓</button>
             </div>
           </div>
@@ -257,10 +269,15 @@
             <h1>Scan history</h1>
             <p>Resume unfinished scans, inspect past invoices, retry failed batches, or download previous exports.</p>
           </div>
-          <a class="button button-secondary" href="/api/backup/db" download="mediflow_backup.db">↓ Backup database</a>
+          <a class="button button-secondary" hidden data-admin href="/api/backup/db" download="mediflow_backup.db">↓ Backup database</a>
         </div>
         <div class="card history-card">
           <div id="historyList" class="history-list"></div>
+          <div class="history-controls">
+            <button class="button button-secondary button-sm" id="prevHistory" type="button" hidden>Previous</button>
+            <span id="historyRange" role="status"></span>
+            <button class="button button-secondary button-sm" id="nextHistory" type="button" hidden>Next</button>
+          </div>
         </div>
       </section>
 
@@ -379,7 +396,8 @@
   <!-- EXPORT PREVIEW MODAL -->
   <div class="modal-backdrop" id="previewModal" hidden>
     <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="previewModalTitle">
-      <div class="modal-header"><div><div class="eyebrow">CSV PREVIEW</div><h2 id="previewModalTitle">Output preview</h2></div><button class="icon-button" id="closePreviewModal" aria-label="Close">×</button></div>
+      <div class="modal-header"><div><div class="eyebrow">EXPORT PREVIEW</div><h2 id="previewModalTitle">Output preview</h2></div><button class="icon-button" id="closePreviewModal" aria-label="Close">×</button></div>
+      <p class="muted small" id="previewNote"></p>
       <div class="table-wrap" id="previewTableWrap"></div>
       <div class="modal-footer"><button class="button button-secondary" id="closePreviewBtn">Close</button></div>
     </div>
@@ -390,17 +408,18 @@
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="supplierModalTitle">
       <div class="modal-header"><div><div class="eyebrow">SUPPLIER PROFILE</div><h2 id="supplierModalTitle">Add supplier</h2></div><button class="icon-button" id="closeSupplierModal" aria-label="Close">×</button></div>
       <div class="modal-grid supplier-form-grid">
-        <div class="field"><label>Supplier name</label><input id="supName" placeholder="e.g. Mankind Pharma Ltd."></div>
-        <div class="field"><label>GSTIN</label><input id="supGstin" placeholder="15-char GSTIN"></div>
-        <div class="field"><label>Default date format</label><input id="supDateFmt" placeholder="DD/MM/YYYY"></div>
-        <div class="field"><label>Default template</label><select id="supTemplate"></select></div>
-        <div class="field full-span"><label>Layout / extraction notes</label><input id="supNotes" placeholder="Notes about table layout, schemes, etc."></div>
-        <div class="field full-span"><label>Product code map (JSON: {"medicine name": "INTERNAL_CODE"})</label><textarea id="supCodeMap" rows="4" placeholder='{}'></textarea></div>
+        <div class="field"><label for="supName">Supplier name</label><input id="supName" placeholder="e.g. Mankind Pharma Ltd."></div>
+        <div class="field"><label for="supGstin">GSTIN</label><input id="supGstin" placeholder="15-char GSTIN"></div>
+        <div class="field"><label for="supDateFmt">Default date format</label><input id="supDateFmt" placeholder="DD/MM/YYYY" list="dateFormats"></div>
+        <div class="field"><label for="supTemplate">Default template</label><select id="supTemplate"></select></div>
+        <div class="field full-span"><label for="supNotes">Layout / extraction notes</label><input id="supNotes" placeholder="Notes about table layout, schemes, etc."></div>
+        <div class="field full-span"><label for="supCodeMap">Product code map in JSON</label><textarea id="supCodeMap" rows="4" placeholder='{"medicine name": "INTERNAL_CODE"}'></textarea></div>
       </div>
       <div class="modal-footer"><button class="button button-secondary" id="cancelSupplierBtn">Cancel</button><button class="button button-primary" id="saveSupplierBtn">Save supplier</button></div>
     </div>
   </div>
 
+  <datalist id="dateFormats"><option value="DD/MM/YYYY"><option value="DD-MM-YYYY"><option value="YYYY-MM-DD"><option value="DD.MM.YYYY"><option value="YYYY/MM/DD"></datalist>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="/static/app.js" defer></script>
 </body>

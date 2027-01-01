@@ -5,6 +5,7 @@ import io
 import re
 from contextlib import nullcontext
 from decimal import Decimal
+from datetime import datetime
 from zipfile import BadZipFile, ZipFile
 from typing import Any
 
@@ -119,6 +120,31 @@ def _get_field_value(source: str, header: dict[str, Any], item: dict[str, Any], 
     return ""
 
 
+XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _date_for_export(value, fmt):
+    if not fmt or not value:
+        return value
+    formats = {"DD/MM/YYYY": "%d/%m/%Y", "DD-MM-YYYY": "%d-%m-%Y", "YYYY-MM-DD": "%Y-%m-%d",
+               "DD.MM.YYYY": "%d.%m.%Y", "YYYY/MM/DD": "%Y/%m/%d"}
+    target = formats.get(fmt.strip().upper())
+    if target:
+        for pattern in formats.values():
+            try:
+                return datetime.strptime(str(value), pattern).strftime(target)
+            except ValueError:
+                continue
+    return value
+
+
+def spreadsheet_cell(value):
+    text = str(value) if value is not None else ""
+    if text.lstrip().startswith(("=", "+", "-", "@")) and not re.fullmatch(r"[+-]\d+(?:\.\d+)?", text):
+        return "'" + text
+    return text
+
+
 def build_rows_for_template(
     *,
     template: dict[str, Any],
@@ -148,16 +174,21 @@ def build_rows_for_template(
                 row.append(str(seq_start + seq_step * idx).zfill(width))
             else:
                 val = _get_field_value(source, header, item, code_map)
-                row.append(_format_like_sample(val, sample))
+                if source in ("header.invoice_date", "header.due_date"):
+                    val = _date_for_export(val, template.get("date_format") or (supplier or {}).get("default_date_format"))
+                if source in ("header.invoice_number", "header.supplier_gstin", "header.buyer_gstin", "item.batch_number"):
+                    row.append(str(val))
+                else:
+                    row.append(_format_like_sample(val, sample))
         output_rows.append(row)
     return headers, output_rows
 
 
-def render_csv_bytes(headers: list[str], rows: list[list[str]], encoding: str = "utf-8-sig") -> bytes:
+def render_csv_bytes(headers: list[str], rows: list[list[str]], encoding: str = "utf-8-sig", *, exact: bool = False) -> bytes:
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\r\n")
-    writer.writerow(headers)
-    writer.writerows(rows)
+    for row in [headers, *rows]:
+        writer.writerow(row if exact else [spreadsheet_cell(cell) for cell in row])
     safe_encoding = encoding if encoding in ("utf-8-sig", "utf-8", "cp1252") else "utf-8-sig"
     return buf.getvalue().encode(safe_encoding, errors="replace")
 
@@ -173,13 +204,11 @@ def render_xlsx_bytes(headers: list[str], rows: list[list[str]]) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "Invoice"
-    ws.append(headers)
-    for row in rows:
-        ws.append(row)
-        r_idx = ws.max_row
+    for r_idx, row in enumerate([headers, *rows], start=1):
         for c_idx, val in enumerate(row, start=1):
             cell = ws.cell(row=r_idx, column=c_idx)
             cell.value = "" if val is None else str(val)
+            cell.data_type = "s"
             cell.number_format = "@"
     out = io.BytesIO()
     wb.save(out)
@@ -195,6 +224,7 @@ def generate_and_store_export(
     supplier: dict[str, Any] | None,
     generated_by: str,
     conn: Any = None,
+    file_format: str = "csv",
 ) -> dict[str, Any]:
     config.ensure_data_dirs()
     headers, rows = build_rows_for_template(
@@ -204,14 +234,17 @@ def generate_and_store_export(
         supplier=supplier,
     )
     encoding = template.get("encoding") or "utf-8-sig"
-    csv_bytes = render_csv_bytes(headers, rows, encoding=encoding)
+    is_excel = file_format == "xlsx"
+    content = (render_xlsx_bytes(headers, rows) if is_excel else
+               render_csv_bytes(headers, rows, encoding=encoding, exact=file_format == "import"))
 
     inv_no = header.get("invoice_number") or group_id
     safe_inv = re.sub(r"[^a-zA-Z0-9_-]", "_", str(inv_no))[:60]
     export_id = db.new_id("exp")
-    filename = f"{safe_inv}_MediVision.csv"
+    suffix = "_exact.csv" if file_format == "import" else ".xlsx" if is_excel else ".csv"
+    filename = f"{safe_inv}_MediVision{suffix}"
     file_path = config.EXPORTS_DIR / f"{export_id}_{filename}"
-    file_path.write_bytes(csv_bytes)
+    file_path.write_bytes(content)
 
     now = db.utc_now()
     with (nullcontext(conn) if conn is not None else db.get_conn()) as conn:
@@ -234,6 +267,7 @@ def generate_and_store_export(
         "filename": filename,
         "file_path": str(file_path),
         "row_count": len(rows),
-        "csv_bytes": csv_bytes,
+        "content": content,
+        "media_type": XLSX_TYPE if is_excel else "text/csv; charset=utf-8",
     }
 

@@ -136,6 +136,12 @@ def group_photos_by_identity(photos: list[dict[str, Any]]) -> list[dict[str, Any
 
     # Sort by upload order so continuation pages attach after their leading page.
     ordered_photos = sorted(photos, key=lambda p: p.get("upload_order", 0))
+    # A page with only a number can appear before either supplier. Check the
+    # entire upload before allowing it to influence a stronger group.
+    identities = [p.get("identity") or {} for p in ordered_photos
+                  if not p.get("is_duplicate_of") and not _is_non_invoice(
+                      (p.get("doc_type") or (p.get("identity") or {}).get("doc_type") or "unknown").lower())]
+    ambiguous_groups = set()
     last_invoice_group: dict[str, Any] | None = None
 
     for photo in ordered_photos:
@@ -149,17 +155,42 @@ def group_photos_by_identity(photos: list[dict[str, Any]]) -> list[dict[str, Any
             last_invoice_group = None
             continue
 
+        number = norm_invoice_no(identity.get("invoice_number"))
+        if number and not norm_gstin(identity.get("supplier_gstin")):
+            name = norm_name(identity.get("supplier_name"))
+            candidates = [other for other in identities if norm_invoice_no(other.get("invoice_number")) == number
+                          and (not name or not norm_name(other.get("supplier_name"))
+                               or name == norm_name(other.get("supplier_name")))]
+            suppliers = {norm_gstin(c.get("supplier_gstin")) for c in candidates} - {""}
+            names = {norm_name(c.get("supplier_name")) for c in candidates} - {""}
+            if len(suppliers) > 1 or (not suppliers and len(names) > 1):
+                separate = _new_group(photo, identity, "Multiple possible suppliers. Check page assignment.", 0.4)
+                ambiguous_groups.add(id(separate))
+                last_invoice_group = None
+                continue
+
         # Try exact/strong identity match first.
         matched_grp = None
         best_conf = 0.0
         best_reason = ""
+        tied = False
         for grp in groups:
+            if id(grp) in ambiguous_groups:
+                continue
             ok, conf, reason = _can_merge(grp, identity)
+            if ok and conf == best_conf:
+                tied = True
             if ok and conf > best_conf:
+                tied = False
                 matched_grp = grp
                 best_conf = conf
                 best_reason = reason
 
+        if tied:
+            separate = _new_group(photo, identity, "Multiple possible invoices. Check the supplier and page assignment.", 0.4)
+            ambiguous_groups.add(id(separate))
+            last_invoice_group = None
+            continue
         if matched_grp is not None:
             matched_grp["photos"].append(photo)
             matched_grp["grouping_confidence"] = min(matched_grp["grouping_confidence"], best_conf)

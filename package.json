@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "build:ocr": "vite build && node scripts/copy-ort-wasm.mjs",
-    "test:ocr": "node --test tests/ocr_client.test.mjs"
+    "pretest:ocr": "npm run build:ocr",
+    "test:ocr": "node --experimental-vm-modules --test tests/ocr*.test.mjs"
   },
   "dependencies": {
     "@paddleocr/paddleocr-js": "0.4.2",

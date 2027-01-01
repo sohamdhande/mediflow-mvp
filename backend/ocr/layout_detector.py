@@ -88,15 +88,48 @@ def _find_table_header_span(lines: list[OcrLine]) -> tuple[int, int] | None:
     return None
 
 
+def _align_cells(lines: list[OcrLine]) -> list[OcrLine]:
+    """Group separate Paddle detections on one baseline for table parsing only."""
+    groups: list[list[OcrLine]] = []
+    for line in lines:
+        if groups:
+            first = groups[-1][0].bbox
+            box = line.bbox
+            overlap = min(first[3], box[3]) - max(first[1], box[1])
+            if overlap >= .6 * max(first[3] - first[1], box[3] - box[1]):
+                groups[-1].append(line)
+                continue
+        groups.append([line])
+    rows = []
+    for cells in groups:
+        if len(cells) == 1:
+            rows.append(cells[0])
+            continue
+        cells.sort(key=lambda cell: cell.bbox[0])
+        original = [min(c.orig_bbox[0] for c in cells), min(c.orig_bbox[1] for c in cells),
+                    max(c.orig_bbox[2] for c in cells), max(c.orig_bbox[3] for c in cells)]
+        rows.append(OcrLine(" ".join(c.text for c in cells), _union_bbox(cells), original,
+                            min(c.confidence for c in cells), [w for c in cells for w in c.words]))
+    return rows
+
+
 def detect_layout_regions(ocr_result: OcrPageResult) -> list[LayoutRegion]:
     """Segment OCR lines into semantic invoice regions without assuming a fixed supplier layout."""
     sorted_lines = sorted(ocr_result.lines, key=lambda ln: (ln.bbox[1], ln.bbox[0]))
     if not sorted_lines:
         return []
 
+    if ocr_result.engine == "paddleocr-js":
+        sorted_lines = _align_cells(sorted_lines)
     span = _find_table_header_span(sorted_lines)
     if span is None:
-        return [LayoutRegion(region_type="header", bbox=_union_bbox(sorted_lines), lines=sorted_lines)]
+        # Surface numbered continuation rows without assuming column positions.
+        starts = [i for i, ln in enumerate(sorted_lines)
+                  if re.match(r"^\s*\d{1,3}\.?\s+\S+", ln.text)
+                  and ln.bbox[0] <= max(120, ocr_result.width * .18)]
+        if not starts:
+            return [LayoutRegion(region_type="header", bbox=_union_bbox(sorted_lines), lines=sorted_lines)]
+        span = (starts[0], starts[0] - 1)
 
     h_start, h_end = span
     header_lines = sorted_lines[:h_start]

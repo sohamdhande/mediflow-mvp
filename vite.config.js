@@ -2,7 +2,7 @@ import { defineConfig } from 'vite';
 import path from 'node:path';
 
 /**
- * Remove the two Emscripten embind `new Function(...)` calls inside
+ * Replace dynamic Emscripten embind factories inside
  * @techstark/opencv-js/dist/opencv.js so the bundled OCR Web Worker runs
  * cleanly under strict CSP (`script-src 'self' 'wasm-unsafe-eval'`) with
  * ZERO `'unsafe-eval'` anywhere in the app or worker.
@@ -21,6 +21,13 @@ function stripOpencvNewFunction() {
     enforce: 'pre',
     transform(code, id) {
       const normId = id.replace(/\\/g, '/');
+      // Do not inline a second, unused SDK worker (including its own OpenCV).
+      if (normId.endsWith('@paddleocr/paddleocr-js/dist/index.mjs')) {
+        const start = code.indexOf('function createDefaultWorker()');
+        const end = code.indexOf('class WorkerBackedPaddleOCR', start);
+        if (start < 0 || end < 0) throw Error('Unexpected PaddleOCR worker API');
+        return { code: code.slice(0, start) + 'function createDefaultWorker(){throw Error("Nested OCR worker disabled")}\n' + code.slice(end), map: null };
+      }
       if (!normId.endsWith('@techstark/opencv-js/dist/opencv.js')) {
         return null;
       }
@@ -32,8 +39,61 @@ function stripOpencvNewFunction() {
         throw new Error('strip-opencv-new-function: makeDynCaller pattern not found in opencv.js');
       }
       out = out.replace(re2, replacement2);
-      if (/new\s+Function\s*\(/.test(out)) {
-        throw new Error('strip-opencv-new-function: unexpected remaining `new Function(` in opencv.js');
+      // The pinned OpenCV also invokes Function indirectly through new_().
+      // Keep arity, type conversion and native resource cleanup intact.
+      function replaceFactory(name, next, body) {
+        const start = out.indexOf('function ' + name + '(');
+        const end = out.indexOf('function ' + next + '(', start);
+        if (start < 0 || end < 0 || !out.slice(start, end).includes('new_(Function,')) {
+          throw Error('Unexpected OpenCV binding: ' + name);
+        }
+        out = out.slice(0, start) + body + out.slice(end);
+      }
+      replaceFactory('craftInvokerFunction', 'heap32VectorToArray', `
+        function craftInvokerFunction(name, types, cls, invoke, target) {
+          const first = types[1] !== null && cls !== null ? 1 : 2;
+          const stacked = types.slice(first).some(t => t.destructorFunction === undefined);
+          const fn = function(...args) {
+            if (args.length !== types.length - 2) throwBindingError(name + ': incorrect argument count');
+            const stack = stacked ? [] : null;
+            const wired = [];
+            let result;
+            try {
+              for (let i = first; i < types.length; i++) {
+                wired.push(types[i].toWireType(stack, i === 1 ? this : args[i - 2]));
+              }
+              result = invoke(target, ...wired);
+            } finally {
+              if (stack) runDestructors(stack);
+              else wired.forEach((value, i) => {
+                const destroy = types[i + first].destructorFunction;
+                if (destroy) destroy(value);
+              });
+            }
+            if (types[0].name !== 'void') return types[0].fromWireType(result);
+          };
+          Object.defineProperty(fn, 'length', {value: types.length - 2});
+          return fn;
+        }
+      `);
+      replaceFactory('__emval_get_method_caller', '__emval_get_property', `
+        function __emval_get_method_caller(count, ptr) {
+          const [result, ...types] = __emval_lookupTypes(count, ptr);
+          return __emval_addMethodCaller(function(handle, name, destructors, address) {
+            const inputs = types.map(type => {
+              const value = type.readValueFromPointer(address);
+              address += type.argPackAdvance;
+              return value;
+            });
+            let value;
+            try { value = handle[name](...inputs); }
+            finally { types.forEach((type, i) => { if (type.deleteObject) type.deleteObject(inputs[i]); }); }
+            if (!result.isVoid) return result.toWireType(destructors, value);
+          });
+        }
+      `);
+      if (/(?:new\s+Function\s*\(|new_\s*\(\s*Function\s*,)/.test(out)) {
+        throw Error('Unexpected dynamic OpenCV binding');
       }
       return { code: out, map: null };
     },
