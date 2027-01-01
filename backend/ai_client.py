@@ -131,7 +131,11 @@ def _generation_options(cfg: dict[str, Any], max_tokens: int) -> dict[str, Any]:
         # The vision Flash endpoint uses max_tokens and prompt-directed JSON.
         return {"max_tokens": max_tokens, "extra_body": {"thinking": {"type": "disabled"}}}
     if cfg.get("provider") == "gemini":
-        return {"response_format": {"type": "json_object"}, "max_tokens": max_tokens}
+        opts: dict[str, Any] = {"response_format": {"type": "json_object"}, "max_tokens": max_tokens}
+        # Disable thinking tokens on Gemini Flash models for fast, deterministic table OCR.
+        if "flash" in str(cfg.get("model", "")).lower():
+            opts["reasoning_effort"] = "none"
+        return opts
     options = {"response_format": {"type": "json_object"}, "max_completion_tokens": max_tokens}
     if cfg.get("provider") == "groq" and cfg["model"] == "qwen/qwen3.8-27b":
         options["reasoning_effort"] = "none"

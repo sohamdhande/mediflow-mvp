@@ -107,8 +107,20 @@ function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 }
 
-async function apiFetch(url, options = {}) {
-  const res = await fetch(url, options);
+async function apiFetch(url, options = {}, timeoutMs = 95000) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(url, {...options, signal: controller.signal});
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Request timed out. Check Scan history to see if it finished, or try again with fewer pages.');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
   if (res.status === 401) {
     window.location.replace('/login');
     throw new Error('Authentication required.');

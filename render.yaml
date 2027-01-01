@@ -11,7 +11,9 @@ services:
       - key: GEMINI_MODEL
         value: gemini-2.5-flash
       - key: GEMINI_AUTO_ESCALATE
-        value: "true"
+        value: "false"
+      - key: AI_REQUEST_TIMEOUT_SECONDS
+        value: "60"
       - key: GEMINI_ESCALATION_MODEL
         value: gemini-flash-latest
       - key: GEMINI_DENSE_ROW_THRESHOLD
