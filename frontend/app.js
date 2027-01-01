@@ -256,12 +256,34 @@ function stopCameraStream() {
   const v = $('cameraVideo'); if (v) v.srcObject = null;
 }
 
+function openNativeCamera() {
+  if (state.photos.length >= state.maxPages) return toast(`Maximum ${state.maxPages} pages per session.`);
+  $('cameraInput').click();
+}
+
 async function openCameraViewfinder() {
   if (state.photos.length >= state.maxPages) return toast(`Maximum ${state.maxPages} pages per session.`);
-  if (!navigator.mediaDevices?.getUserMedia) return $('cameraInput').click();
+  if (!navigator.mediaDevices?.getUserMedia) return openNativeCamera();
   stopCameraStream();
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: {ideal: state.cameraFacing}, width: {ideal: 1920}, height: {ideal: 1080}}, audio: false});
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: {ideal: state.cameraFacing},
+        width: {ideal: 4096},
+        height: {ideal: 3072},
+      },
+      audio: false,
+    });
+    const track = stream.getVideoTracks()[0];
+    // Ask hardware camera for continuous autofocus, exposure & white balance when supported.
+    if (track?.getCapabilities && track?.applyConstraints) {
+      const caps = track.getCapabilities();
+      const adv = {};
+      if (caps.focusMode?.includes?.('continuous')) adv.focusMode = 'continuous';
+      if (caps.exposureMode?.includes?.('continuous')) adv.exposureMode = 'continuous';
+      if (caps.whiteBalanceMode?.includes?.('continuous')) adv.whiteBalanceMode = 'continuous';
+      if (Object.keys(adv).length) track.applyConstraints({advanced: [adv]}).catch(() => {});
+    }
     state.cameraStream = stream;
     state.cameraPermission = 'granted'; localStorage.setItem('mediflow_camera_granted', '1'); updateCameraStatusUI();
     $('cameraVideo').srcObject = stream;
@@ -270,25 +292,77 @@ async function openCameraViewfinder() {
   } catch (err) {
     const denied = err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError';
     if (denied) showCameraPermissionModal('Camera blocked. Allow permission in browser settings or upload files.');
-    else $('cameraInput').click();
+    else openNativeCamera();
   }
 }
 
 function closeCameraViewfinder() { stopCameraStream(); $('cameraModal').hidden = true; }
 
-function captureFromViewfinder() {
+async function focusCameraAt(event) {
+  const track = state.cameraStream?.getVideoTracks?.()[0];
+  if (!track?.getCapabilities || !track?.applyConstraints) return;
+  const video = $('cameraVideo');
+  const rect = video.getBoundingClientRect();
+  const x = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+  const y = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+  const caps = track.getCapabilities();
+  const adv = {};
+  if (caps.pointsOfInterest) adv.pointsOfInterest = [{x, y}];
+  if (caps.focusMode?.includes?.('single-shot')) adv.focusMode = 'single-shot';
+  else if (caps.focusMode?.includes?.('continuous')) adv.focusMode = 'continuous';
+  if (Object.keys(adv).length) {
+    try { await track.applyConstraints({advanced: [adv]}); toast('Focused', 900); } catch {}
+  }
+}
+
+async function captureFromViewfinder() {
   if (state.photos.length >= state.maxPages) return toast(`Maximum ${state.maxPages} pages.`);
-  const video = $('cameraVideo'); if (!video.videoWidth) return;
-  const flash = $('cameraFlash'); flash.classList.remove('active'); void flash.offsetWidth; flash.classList.add('active');
-  const canvas = document.createElement('canvas'); canvas.width = video.videoWidth; canvas.height = video.videoHeight;
-  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-  canvas.toBlob((blob) => {
+  const video = $('cameraVideo');
+  const track = state.cameraStream?.getVideoTracks?.()[0];
+  const flash = $('cameraFlash');
+  const shutterBtn = $('capturePhotoBtn');
+  if (shutterBtn) shutterBtn.disabled = true;
+  flash.classList.remove('active'); void flash.offsetWidth; flash.classList.add('active');
+
+  const pushBlob = (blob, label) => {
     if (!blob) return;
     const n = state.photos.length + 1;
-    state.photos.push({file: new File([blob], `invoice-page-${n}.jpg`, {type: 'image/jpeg'}), url: URL.createObjectURL(blob)});
-    renderPhotos(); $('cameraPageBadge').textContent = `${state.photos.length} / ${state.maxPages}`;
-    toast(`Captured page ${n}.`);
-  }, 'image/jpeg', 0.9);
+    state.photos.push({file: new File([blob], `invoice-page-${n}.jpg`, {type: blob.type || 'image/jpeg'}), url: URL.createObjectURL(blob)});
+    renderPhotos();
+    $('cameraPageBadge').textContent = `${state.photos.length} / ${state.maxPages}`;
+    toast(`Captured page ${n} (${label}).`, 1800);
+  };
+
+  try {
+    // 1. Prefer hardware ImageCapture.takePhoto() for TRUE full-resolution camera-app clarity!
+    if (typeof window.ImageCapture === 'function' && track) {
+      try {
+        const ic = new window.ImageCapture(track);
+        const caps = ic.getPhotoCapabilities ? await ic.getPhotoCapabilities().catch(() => null) : null;
+        const opts = {};
+        if (caps?.imageWidth?.max) opts.imageWidth = caps.imageWidth.max;
+        if (caps?.imageHeight?.max) opts.imageHeight = caps.imageHeight.max;
+        const blob = await ic.takePhoto(opts);
+        pushBlob(blob, 'full sensor HD');
+        return;
+      } catch {}
+    }
+
+    // 2. Fallback: highest-resolution video frame at JPEG quality 0.95 (no blurry 0.90 compression).
+    if (!video.videoWidth) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    await new Promise((resolve) => {
+      canvas.toBlob((blob) => {
+        pushBlob(blob, `${canvas.width}×${canvas.height}`);
+        resolve();
+      }, 'image/jpeg', 0.95);
+    });
+  } finally {
+    if (shutterBtn) shutterBtn.disabled = false;
+  }
 }
 
 // --- Upload Queue ---
@@ -835,10 +909,11 @@ function wireEvents() {
   $('mobileMenu').addEventListener('click', () => $('sidebar').classList.toggle('open'));
   $('logoutBtn').addEventListener('click', async () => { await fetch('/api/auth/logout', {method: 'POST'}); window.location.replace('/login'); });
 
-  // Upload & camera
-  $('cameraBtn').addEventListener('click', openCameraViewfinder);
-  $('mobileQuickScan')?.addEventListener('click', () => { navigate('scan'); openCameraViewfinder(); });
+  // Upload & camera — use native OS Camera app for razor-sharp 12MP+ invoice clarity on mobile!
+  $('cameraBtn').addEventListener('click', () => isCameraMode() ? openNativeCamera() : openCameraViewfinder());
+  $('mobileQuickScan')?.addEventListener('click', () => { navigate('scan'); openNativeCamera(); });
   $('cameraStatusPill')?.addEventListener('click', () => state.cameraPermission === 'granted' ? openCameraViewfinder() : showCameraPermissionModal());
+  $('cameraVideo')?.addEventListener('click', focusCameraAt);
   $('enableCameraBtn')?.addEventListener('click', requestCameraPermission);
   $('skipCameraBtn')?.addEventListener('click', () => { sessionStorage.setItem('mediflow_camera_prompted', '1'); hideCameraPermissionModal(); $('galleryInput').click(); });
   $('closeCameraModal')?.addEventListener('click', closeCameraViewfinder);

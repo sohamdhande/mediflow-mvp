@@ -1,4 +1,4 @@
-const CACHE = 'mediflow-shell-v7';
+const CACHE = 'mediflow-shell-v8';
 const PUBLIC_SHELL = ['/static/styles.css', '/manifest.webmanifest', '/static/icons/icon.svg'];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(PUBLIC_SHELL)));
