@@ -606,6 +606,51 @@ def test_retry_after_parser_handles_groq_429_message():
     assert _extract_retry_after_seconds(exc_ms) == 1.0
 
 
+def test_gemini_auto_escalation_retries_succeeded_batch_without_name_error():
+    sid, _ = pipeline.create_session_with_photos(
+        files=[("dense.jpg", "image/jpeg", make_jpeg(marker=88))],
+        created_by="tester",
+    )
+    bad_item = {
+        "source_page": 1, "row_number": 1, "item_name": "MED X",
+        "batch_number": "B1", "expiry_date": "DEC-28", "paid_quantity": "10",
+        "taxable_value": "100.00", "cgst_amount": "2.50", "sgst_amount": "2.50",
+        "net_amount": "999.00",  # triggers ITEM_TAX_SUM_MISMATCH
+    }
+    good_item = {**bad_item, "net_amount": "105.00"}
+    models_seen = []
+
+    def handler(_call, kwargs):
+        models_seen.append(kwargs.get("model"))
+        if "classification" in kwargs["messages"][0]["content"].lower():
+            return {
+                "pages": [{
+                    "photo_index": 1, "doc_type": "invoice_header", "has_medicine_rows": True,
+                    "supplier_name": "Mankind", "supplier_gstin": "27AAACM9401C1ZV",
+                    "invoice_number": "ESC-001", "invoice_date": "28/12/2026",
+                    "page_number": 1, "total_pages": 1,
+                }],
+                "warnings": [],
+            }
+        if kwargs.get("model") == "gemini-flash-latest":
+            return {"header": {}, "items": [good_item], "warnings": []}
+        return {"header": {}, "items": [bad_item], "warnings": []}
+
+    esc_cfg = {
+        **FAKE_CFG,
+        "provider": "gemini",
+        "model": "gemini-2.5-flash",
+        "escalation_model": "gemini-flash-latest",
+        "dense_row_threshold": 10,
+    }
+    ai = FakeAIClient(handler)
+    pipeline.classify_and_group_session(sid, ai_client=ai, ai_cfg=esc_cfg)
+    session = pipeline.extract_session(sid, ai_client=ai, ai_cfg=esc_cfg)
+    assert "gemini-flash-latest" in models_seen
+    grp = session["groups"][0]
+    assert grp["items"][0]["net_amount"] == "105.00"
+
+
 
 def _scan(count=2, number="A-12"):
     files = [(f"{n}.jpg", "image/jpeg", make_jpeg(marker=n)) for n in range(1, count + 1)]

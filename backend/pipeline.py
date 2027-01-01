@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from fastapi import HTTPException
 
@@ -462,15 +465,18 @@ def _classify_photos(session_id: str, photo_rows: list[dict[str, Any]], ai_clien
             conn.executemany("DELETE FROM pending_page_reads WHERE photo_id=?", [(pid,) for pid in reads])
 
 
-def _claim_batches(session_id: str | None, group_id: str | None, batch_id: str | None) -> list[dict[str, Any]]:
+def _claim_batches(session_id: str | None, group_id: str | None, batch_id: str | None, allow_succeeded: bool = False) -> list[dict[str, Any]]:
     """Reserve work in a short transaction. Concurrent requests cannot claim it twice."""
     with db.get_conn(write=True) as conn:
         if batch_id:
             row = conn.execute("SELECT group_id, status FROM extraction_batches WHERE id = ?", (batch_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "Batch not found.")
-            if row["status"] not in ("pending", "failed"):
+            allowed = ("pending", "failed", "succeeded") if allow_succeeded else ("pending", "failed")
+            if row["status"] not in allowed:
                 raise HTTPException(409, "Only pending or failed batches can be retried.")
+            if allow_succeeded and row["status"] == "succeeded":
+                conn.execute("UPDATE extraction_batches SET status = 'pending' WHERE id = ?", (batch_id,))
             group_id = row["group_id"]
         if group_id:
             row = conn.execute("SELECT session_id, status FROM invoice_groups WHERE id = ?", (group_id,)).fetchone()
@@ -560,8 +566,9 @@ def _commit_batches(jobs: list[dict[str, Any]], results: list[Any]) -> list[dict
 
 
 def _run_extraction(*, session_id: str | None = None, group_id: str | None = None, batch_id: str | None = None,
-                    ai_client: Any = None, ai_cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    jobs = _claim_batches(session_id, group_id, batch_id)
+                    ai_client: Any = None, ai_cfg: dict[str, Any] | None = None,
+                    allow_succeeded: bool = False) -> list[dict[str, Any]]:
+    jobs = _claim_batches(session_id, group_id, batch_id, allow_succeeded=allow_succeeded)
     if not jobs:
         return []
 
@@ -649,13 +656,13 @@ def _maybe_escalate_groups(session_id: str | None, group_id: str | None, ai_clie
             batch_ids = [
                 r["id"]
                 for r in conn.execute(
-                    "SELECT id FROM extraction_batches WHERE group_id = ? AND status = 'succeeded' AND model != ?",
+                    "SELECT id FROM extraction_batches WHERE group_id = ? AND status = 'succeeded' AND COALESCE(model, '') != ?",
                     (gid, esc_model),
                 ).fetchall()
             ]
         for bid in batch_ids:
             try:
-                _run_extraction(batch_id=bid, ai_client=ai_client, ai_cfg=esc_cfg)
+                _run_extraction(batch_id=bid, ai_client=ai_client, ai_cfg=esc_cfg, allow_succeeded=True)
             except Exception as exc:
                 logger.warning("Auto-escalation failed for batch %s: %s", bid, exc)
 
