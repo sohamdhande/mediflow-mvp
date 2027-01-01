@@ -9,7 +9,8 @@ from backend.ocr.base import OcrPageResult
 LABEL_PATTERNS: dict[str, re.Pattern[str]] = {
     "invoice_number": re.compile(r"(?:tax\s*invoice|invoice|inv|bill)\s*(?:no\.?|number|#)\s*[:\-]?", re.IGNORECASE),
     "sap_invoice_number": re.compile(r"\bsap\s*(?:invoice|inv)\s*(?:no\.?|number|#)\s*[:\-]?", re.IGNORECASE),
-    "invoice_date": re.compile(r"(?:invoice|inv|bill)\s*date\s*[:\-]?", re.IGNORECASE),
+    "invoice_date": re.compile(r"(?:invoice|inv|bill)\s*date\s*[:\-]?|\bdate\s*[:\-]", re.IGNORECASE),
+    "due_date": re.compile(r"(?:payment\s*)?due\s*date\s*[:\-]?", re.IGNORECASE),
     "supplier_gstin": re.compile(r"\bgst(?:in|\s*no\.?)?\s*[:\-]?", re.IGNORECASE),
     "order_number": re.compile(r"(?:order|p\.?o\.?)\s*(?:no\.?|number)\s*[:\-]?", re.IGNORECASE),
     "buyer_code": re.compile(r"(?:customer|cust\.?|party|dealer|buyer)\s*code\s*[:\-]?", re.IGNORECASE),
@@ -30,35 +31,71 @@ def extract_labeled_fields(ocr_result: OcrPageResult) -> dict[str, dict[str, Any
         for key, pat in LABEL_PATTERNS.items():
             for m in pat.finditer(txt):
                 field_name = key
-                if key == "invoice_number" and re.search(r"(?:e[ -]?way|sap)\s*$", txt[:m.start()], re.I):
+                prefix = txt[:m.start()]
+                if key == "invoice_number" and re.search(r"(?:e[ -]?way|sap)\s*$", prefix, re.I):
                     continue
-                if key == "supplier_gstin" and re.search(
-                    r"\b(buyer|customer|recipient|consignee|bill(?:ed)?\s*to|ship\s*to)(?:'s)?\s*[:\-]?\s*$", txt[:m.start()], re.I
-                ):
-                    field_name = "buyer_gstin"
+                if key == "invoice_date" and re.search(r"(?:due|lr|l\.r\.?|challan|po|order|e[\-\s]?way)\s*$", prefix, re.I):
+                    continue
+                if key == "supplier_gstin":
+                    # Ignore "GST ADDRESS:" lines — only match GSTIN / GST NO.
+                    if re.search(r"address", txt[m.end():m.end() + 12], re.I):
+                        continue
+                    if re.search(
+                        r"\b(buyer|customer|recipient|consignee|bill(?:ed)?\s*to|ship\s*to)(?:'s)?\s*[:\-]?\s*$",
+                        prefix, re.I,
+                    ):
+                        field_name = "buyer_gstin"
                 if field_name in found:
-                    continue
+                    # A second distinct GSTIN line belongs to the buyer section when buyer_gstin is empty.
+                    if field_name == "supplier_gstin" and "buyer_gstin" not in found:
+                        field_name = "buyer_gstin"
+                    else:
+                        continue
                 tail = txt[m.end():].strip()
                 source = line
                 if not tail:
                     x, y, right, bottom = line.bbox
+                    w = max(1, right - x)
                     h = max(1, bottom - y)
-                    nearby = [other for other in lines[max(0,i-5):i+6] if other is not line and
-                              ((abs(other.bbox[1]-y) < h*.6 and right-3 <= other.bbox[0] <= right+10*h)
-                               or (bottom-2 <= other.bbox[1] <= bottom+1.5*h and abs(other.bbox[0]-x) <= 3*h))]
-                    if len(nearby) != 1:
+                    is_vertical = h > w * 1.4
+                    if is_vertical:
+                        # Sideways 90° text: value sits immediately below/above along the same x-column.
+                        nearby = [
+                            other for other in lines
+                            if other is not line
+                            and abs(other.bbox[0] - x) < max(w * 0.9, 12)
+                            and bottom - 3 <= other.bbox[1] <= bottom + 10 * w
+                        ]
+                    else:
+                        nearby = [
+                            other for other in lines
+                            if other is not line and (
+                                (abs(other.bbox[1] - y) < max(h * 0.9, 12) and right - 3 <= other.bbox[0] <= right + 10 * h)
+                                or (bottom - 2 <= other.bbox[1] <= bottom + 1.5 * h and abs(other.bbox[0] - x) <= 3 * h)
+                            )
+                        ]
+                    if not nearby:
                         continue
-                    source = nearby[0]
+                    source = min(
+                        nearby,
+                        key=lambda o: (o.bbox[1] - bottom) if is_vertical else abs(o.bbox[0] - right) + abs(o.bbox[1] - y),
+                    )
                     tail = source.text.strip()
                     if any(pattern.search(tail) for pattern in LABEL_PATTERNS.values()):
                         continue
+                tail = tail.lstrip(":-– ").strip()
                 if not tail:
                     continue
-                token = tail.split()[0]
+                token = tail.split()[0].lstrip(":-– ").rstrip(",;")
                 if field_name == "invoice_number" and not any(ch.isdigit() for ch in token):
                     continue
-                if field_name.endswith("gstin") and not re.fullmatch(r"[A-Za-z0-9]{15}", token):
+                if field_name == "invoice_date" and not re.search(r"\d{1,4}[/.\-]\d{1,2}[/.\-]\d{2,4}", token):
                     continue
+                if field_name.endswith("gstin"):
+                    if not re.fullmatch(r"[A-Za-z0-9]{15}", token):
+                        continue
+                    if field_name == "buyer_gstin" and found.get("supplier_gstin", {}).get("value") == token:
+                        continue
                 found[field_name] = {
                     "value": token, "bbox": source.bbox, "orig_bbox": source.orig_bbox,
                     "confidence": min(line.confidence, source.confidence),

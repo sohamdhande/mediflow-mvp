@@ -293,6 +293,8 @@ def validate_group(
     sum_net = Decimal("0")
     sum_net_count = 0
     sum_taxable = Decimal("0")
+    sum_discount = Decimal("0")
+    sum_discount_count = 0
     sum_cgst = Decimal("0")
     sum_sgst = Decimal("0")
     sum_igst = Decimal("0")
@@ -454,6 +456,10 @@ def validate_group(
             sum_net_count += 1
         if taxable is not None:
             sum_taxable += taxable
+        disc_amt = to_decimal(item.get("discount_amount"))
+        if disc_amt is not None:
+            sum_discount += disc_amt
+            sum_discount_count += 1
         sum_cgst += cgst_amt
         sum_sgst += sgst_amt
         sum_igst += igst_amt
@@ -528,7 +534,14 @@ def validate_group(
         amount = to_decimal(header.get(key))
         item_key = "taxable_value" if field == "taxable" else f"{field}_amount"
         if amount is not None and items and all(to_decimal(row.get(item_key)) is not None for row in items):
-            if abs(amount - total) > MONEY_TOLERANCE:
+            matches = abs(amount - total) <= MONEY_TOLERANCE
+            # Many pharma bills (e.g. Macleods) store gross VALUE in taxable_value and trade discount
+            # in discount_amount, so net taxable base = SUM(VALUE) - SUM(DISC AMOUNT) == SUM(NET VALUE).
+            if not matches and field == "taxable" and sum_discount_count == len(items):
+                net_after_discount = total - sum_discount
+                if abs(amount - net_after_discount) <= MONEY_TOLERANCE:
+                    matches = True
+            if not matches:
                 issues.append(_issue(code=f"{field.upper()}_TOTAL_MISMATCH", severity="review",
                                      category="financial", field=key,
                                      message=f"{field.upper()} rows add up to {total:.2f}, printed total is {amount:.2f}."))

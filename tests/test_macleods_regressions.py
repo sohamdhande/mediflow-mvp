@@ -217,3 +217,61 @@ def test_label_aware_field_extractor_separates_tax_inv_sap_inv_po_and_cust_code(
     assert fields["order_number"]["value"] == "2515"
     assert fields["buyer_code"]["value"] == "1006029"
 
+
+def test_gross_minus_discount_matches_taxable_total_without_false_warning():
+    items = _macleods_clean_items()
+    gross_vals = ["10265.40", "2884.50", "2680.50", "1369.00", "6845.00", "1472.00", "4157.80"]
+    disc_vals = ["8212.32", "1557.63", "1447.47", "123.21", "1916.60", "235.52", "2785.73"]
+    for it, gv, dv in zip(items, gross_vals, disc_vals):
+        it["taxable_value"] = gv
+        it["discount_amount"] = dv
+    header = {
+        "supplier_name": "MACLEODS PHARMACEUTICALS LTD",
+        "supplier_gstin": "27AAACM4100C1Z9",
+        "buyer_gstin": "27AANFS0213N1ZZ",
+        "invoice_number": "261402128415",
+        "invoice_date": "30/12/2026",
+        "buyer_name": "SARASWATI MEDICAL & GENERAL STORES",
+        "taxable_total": "13395.72",
+        "cgst_total": "334.89",
+        "sgst_total": "334.89",
+    }
+    _, issues, missing = validate_group(
+        group={"is_non_invoice": False, "grouping_confidence": 0.99, "expected_total_pages": 3},
+        header=header,
+        pages=[{"id": "p1", "role": "invoice_page", "page_order": 1, "printed_page_number": 1, "printed_total_pages": 3}],
+        batches=[{"batch_index": 0, "status": "succeeded", "page_numbers": [1]}],
+        items=items,
+    )
+    assert missing == [2, 3]
+    assert "TAXABLE_TOTAL_MISMATCH" not in {i["code"] for i in issues}
+
+
+def test_vertical_colon_prefixed_gstins_and_plain_date_extract_cleanly():
+    from backend.ocr.base import OcrLine, OcrPageResult
+    from backend.ocr.field_extractor import extract_labeled_fields
+
+    ocr = OcrPageResult(
+        engine="paddleocr-js",
+        page_number=1,
+        width=899,
+        height=1599,
+        orig_width=899,
+        orig_height=1599,
+        full_text="",
+        lines=[
+            OcrLine(text="GST ADDRESS: SHOP NO.01", bbox=[626, 65, 645, 420], orig_bbox=[626, 65, 645, 420], confidence=0.97),
+            OcrLine(text="GST NO.", bbox=[734, 70, 750, 127], orig_bbox=[734, 70, 750, 127], confidence=0.99),
+            OcrLine(text=":27AAACM4100C1Z9", bbox=[732, 169, 750, 306], orig_bbox=[732, 169, 750, 306], confidence=0.99),
+            OcrLine(text="GST NO.", bbox=[671, 422, 687, 482], orig_bbox=[671, 422, 687, 482], confidence=0.99),
+            OcrLine(text=":27AANFS0213N1ZZ", bbox=[669, 522, 690, 653], orig_bbox=[669, 522, 690, 653], confidence=0.98),
+            OcrLine(text="DUE DATE: 19/01/2027", bbox=[661, 947, 679, 1082], orig_bbox=[661, 947, 679, 1082], confidence=0.98),
+            OcrLine(text="DATE: 30/12/2026", bbox=[676, 948, 692, 1059], orig_bbox=[676, 948, 692, 1059], confidence=0.99),
+        ],
+    )
+    fields = extract_labeled_fields(ocr)
+    assert fields["supplier_gstin"]["value"] == "27AAACM4100C1Z9"
+    assert fields["buyer_gstin"]["value"] == "27AANFS0213N1ZZ"
+    assert fields["invoice_date"]["value"] == "30/12/2026"
+    assert fields["due_date"]["value"] == "19/01/2027"
+
