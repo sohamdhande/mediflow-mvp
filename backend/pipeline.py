@@ -667,54 +667,154 @@ def _maybe_escalate_groups(session_id: str | None, group_id: str | None, ai_clie
                 logger.warning("Auto-escalation failed for batch %s: %s", bid, exc)
 
 
+def _load_client_ocr_result(photo_id: str, page_number: int) -> Any | None:
+    """
+    Load and validate a submitted on-device PaddleOCR result from `ocr_cache`.
+    Returns an OcrPageResult (with OcrLine/OcrWord populated) or None if missing/invalid.
+    """
+    from backend.ocr.base import OcrLine, OcrPageResult, OcrWord
+
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT engine, result_json FROM ocr_cache WHERE photo_id = ? AND engine = 'paddleocr-js'",
+            (photo_id,),
+        ).fetchone()
+    if not row:
+        return None
+    data = db.json_loads(row["result_json"], None)
+    if not isinstance(data, dict) or data.get("engine") != "paddleocr-js":
+        return None
+    width = int(data.get("width") or 0)
+    height = int(data.get("height") or 0)
+    orig_width = int(data.get("orig_width") or width)
+    orig_height = int(data.get("orig_height") or height)
+    if width <= 0 or height <= 0:
+        return None
+
+    lines: list[OcrLine] = []
+    words: list[OcrWord] = []
+    for raw_ln in data.get("lines") or []:
+        text = raw_ln.get("text")
+        bbox = raw_ln.get("bbox")
+        orig_bbox = raw_ln.get("orig_bbox") or bbox
+        if not isinstance(text, str) or not text or not isinstance(bbox, list) or len(bbox) != 4:
+            continue
+        conf = float(raw_ln.get("confidence") or 0.0)
+        bbox_int = [int(v) for v in bbox]
+        orig_bbox_int = [int(v) for v in orig_bbox] if isinstance(orig_bbox, list) and len(orig_bbox) == 4 else bbox_int
+        # Synthesize coarse word boxes proportionally so existing layout/table/critical-field extractors work seamlessly.
+        tokens = text.split()
+        ln_words: list[OcrWord] = []
+        if tokens:
+            span = max(1, bbox_int[2] - bbox_int[0])
+            ospan = max(1, orig_bbox_int[2] - orig_bbox_int[0])
+            total_chars = max(1, sum(len(t) for t in tokens))
+            cursor = 0
+            for t in tokens:
+                fx1 = cursor / total_chars
+                cursor += len(t)
+                fx2 = cursor / total_chars
+                wb = [
+                    bbox_int[0] + round(span * fx1),
+                    bbox_int[1],
+                    bbox_int[0] + round(span * fx2),
+                    bbox_int[3],
+                ]
+                owb = [
+                    orig_bbox_int[0] + round(ospan * fx1),
+                    orig_bbox_int[1],
+                    orig_bbox_int[0] + round(ospan * fx2),
+                    orig_bbox_int[3],
+                ]
+                w = OcrWord(text=t, bbox=wb, orig_bbox=owb, confidence=conf)
+                ln_words.append(w)
+                words.append(w)
+        lines.append(OcrLine(text=text, bbox=bbox_int, orig_bbox=orig_bbox_int, confidence=conf, words=ln_words))
+
+    return OcrPageResult(
+        engine="paddleocr-js",
+        page_number=page_number,
+        width=width,
+        height=height,
+        orig_width=orig_width,
+        orig_height=orig_height,
+        full_text=data.get("full_text") or "\n".join(ln.text for ln in lines),
+        words=words,
+        lines=lines,
+        warnings=list(data.get("warnings") or []),
+    )
+
+
+def _norm_compare(val: Any) -> str:
+    return "".join(ch for ch in str(val or "").upper() if ch.isalnum())
+
+
 def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[str, Any]:
     """
-    Automatic v0.5 OCR integration stage.
+    Automatic v0.6 OCR integration stage.
 
-    For each invoice page in the group:
-      1. Reuse cached OCR result from SQLite `ocr_cache` when available.
-      2. Run recognize_image() -> detect_layout_regions() -> extract_labeled_fields() -> extract_table_rows_from_ocr().
-      3. Reconcile critical fields against Vision AI header WITHOUT silently overwriting either candidate.
-      4. Save high-resolution evidence crops and persist `critical_field_evidence` (preserving operator edits).
-      5. Never duplicate medicine rows; emit `OCR_AI_CONFLICT` review issues when OCR and Vision disagree.
+    Priority per page:
+      1. Valid client-side on-device `paddleocr-js` result persisted in `ocr_cache` (bypasses server Tesseract!).
+      2. Server OCR fallback (`ocr_engine` or configured `get_ocr_adapter()`, e.g., Tesseract).
+
+    Never returns early if server OCR is unavailable when client OCR results exist.
+    Reconciles both critical header fields AND reconstructed medicine rows against Vision AI
+    without silently overwriting or duplicating rows.
     """
     from backend import critical_fields
     from backend.ocr import detect_layout_regions, extract_table_rows_from_ocr, get_ocr_adapter
 
-    engine = ocr_engine or get_ocr_adapter()
-    if not engine.available():
-        return {"engine": engine.name, "pages_scanned": 0, "evidence_count": 0, "ocr_rows": 0}
-
     group = db.get_group_detail(group_id)
     if not group or group.get("is_non_invoice"):
-        return {"engine": engine.name, "pages_scanned": 0, "evidence_count": 0, "ocr_rows": 0}
+        return {"engine": "none", "engines_used": {}, "bypassed_server_ocr": 0, "pages_scanned": 0, "evidence_count": 0, "ocr_rows": 0}
 
     pages = [p for p in (group.get("pages") or []) if p.get("role", "invoice_page") == "invoice_page" and not p.get("is_duplicate_of")]
     if not pages:
-        return {"engine": engine.name, "pages_scanned": 0, "evidence_count": 0, "ocr_rows": 0}
+        return {"engine": "none", "engines_used": {}, "bypassed_server_ocr": 0, "pages_scanned": 0, "evidence_count": 0, "ocr_rows": 0}
 
+    server_engine = ocr_engine
+    server_engine_loaded = ocr_engine is not None
     now = db.utc_now()
     header = group.get("header") or {}
+    vision_items = group.get("items") or []
     total_ocr_rows = 0
-    all_reconciled: dict[str, dict[str, Any]] = {}
+    all_ocr_rows: list[Any] = []
+    all_reconciled: dict[str, tuple[dict[str, Any], str]] = {}
+    engines_used: dict[str, str] = {}
+    bypassed_server_ocr = 0
+    pages_scanned = 0
 
     for page in pages:
         photo_id = page["id"]
         photo_path = page.get("enhanced_path") or page.get("original_path")
-        if not photo_path or not Path(photo_path).is_file():
-            continue
         pnum = int(page.get("page_order") or 1)
-        ocr_result = engine.recognize_image(photo_path, page_number=pnum)
+
+        # 1. Prefer persisted on-device PaddleOCR result (bypasses server Tesseract!).
+        ocr_result = _load_client_ocr_result(photo_id, pnum)
+        if ocr_result is not None:
+            engines_used[photo_id] = "paddleocr-js"
+            bypassed_server_ocr += 1
+        else:
+            # 2. Fall back to server OCR adapter (e.g. Tesseract) only when client OCR is missing/invalid.
+            if not server_engine_loaded:
+                server_engine = get_ocr_adapter()
+                server_engine_loaded = True
+            if not server_engine or not server_engine.available() or not photo_path or not Path(photo_path).is_file():
+                continue
+            ocr_result = server_engine.recognize_image(photo_path, page_number=pnum)
+            engines_used[photo_id] = server_engine.name
+            with db.get_conn(write=True) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO ocr_cache (photo_id, engine, result_json, created_at) VALUES (?, ?, ?, ?)",
+                    (photo_id, server_engine.name, db.json_dumps(ocr_result.to_dict()), now),
+                )
+
+        pages_scanned += 1
         _regions = detect_layout_regions(ocr_result)
         ocr_rows = extract_table_rows_from_ocr(ocr_result, photo_id=photo_id)
         total_ocr_rows += len(ocr_rows)
+        all_ocr_rows.extend(ocr_rows)
         located = critical_fields.find_labeled_field_bboxes(ocr_result)
-
-        with db.get_conn(write=True) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO ocr_cache (photo_id, engine, result_json, created_at) VALUES (?, ?, ?, ?)",
-                (photo_id, engine.name, db.json_dumps(ocr_result.to_dict()), now),
-            )
 
         for field_name in ("invoice_number", "supplier_gstin", "buyer_gstin", "invoice_date", "order_number", "irn"):
             if field_name in all_reconciled and all_reconciled[field_name][0].get("ocr_value"):
@@ -730,7 +830,47 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
                 source_bbox=loc["bbox"] if loc else None,
             )
             if field_name not in all_reconciled or rec.get("ocr_value"):
-                all_reconciled[field_name] = (rec, photo_path)
+                all_reconciled[field_name] = (rec, photo_path or "")
+
+    # Reconcile OCR table rows against Vision AI medicine_items (read-only flags, never silently insert/duplicate).
+    row_conflicts: list[tuple[str | None, str, str]] = []
+    extra_candidates: list[tuple[int, str]] = []
+    for orow in all_ocr_rows:
+        o_batch = _norm_compare(orow.batch_number_raw)
+        o_name = _norm_compare(orow.item_name_raw)
+        if not o_batch and len(o_name) < 4:
+            continue
+        matched = None
+        for vit in vision_items:
+            if int(vit.get("source_page") or 1) != int(orow.source_page or 1):
+                continue
+            v_batch = _norm_compare(vit.get("batch_number"))
+            v_name = _norm_compare(vit.get("item_name"))
+            if o_batch and v_batch and o_batch == v_batch:
+                matched = vit
+                break
+            if o_name and v_name and (o_name[:8] == v_name[:8] or o_name in v_name or v_name in o_name):
+                matched = vit
+                break
+        if matched is None:
+            if orow.item_name_raw and orow.ocr_confidence >= 0.45:
+                extra_candidates.append(
+                    (int(orow.source_page or 1), f"Page {orow.source_page}: OCR detected '{orow.item_name_raw}' (batch: {orow.batch_number_raw or '—'}) not matched to an AI row. Review before adding.")
+                )
+            continue
+        if matched.get("manually_edited"):
+            continue
+        for ocr_attr, vis_key, label in (
+            ("batch_number_raw", "batch_number", "batch_number"),
+            ("expiry_date_raw", "expiry_date", "expiry_date"),
+            ("mrp_raw", "mrp", "mrp"),
+            ("ptr_raw", "ptr", "ptr"),
+            ("net_amount_raw", "net_amount", "net_amount"),
+        ):
+            o_val = (getattr(orow, ocr_attr, None) or "").strip()
+            v_val = str(matched.get(vis_key) or "").strip()
+            if o_val and v_val and _norm_compare(o_val) != _norm_compare(v_val):
+                row_conflicts.append((matched["id"], label, f"OCR '{o_val}' differs from AI '{v_val}' on row p.{orow.source_page}."))
 
     evidence_count = 0
     conflicts: list[tuple[str, str]] = []
@@ -742,7 +882,7 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
             ).fetchone()
             ev_id = existing["id"] if existing else db.new_id("cfe")
             crop_path_str: str | None = None
-            if rec.get("source_bbox") and photo_path:
+            if rec.get("source_bbox") and photo_path and Path(photo_path).is_file():
                 try:
                     crop_path_str = str(critical_fields.save_field_crop(photo_path, rec["source_bbox"], ev_id))
                 except Exception:
@@ -779,7 +919,10 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
                 conflicts.append((field_name, rec["ambiguity_reason"] or f"OCR '{rec['ocr_value']}' differs from AI '{rec['vision_value']}'."))
 
         # Surface OCR vs AI disagreements as review validation issues (idempotent replace).
-        conn.execute("DELETE FROM validation_issues WHERE group_id = ? AND code = 'OCR_AI_CONFLICT'", (group_id,))
+        conn.execute(
+            "DELETE FROM validation_issues WHERE group_id = ? AND code IN ('OCR_AI_CONFLICT', 'OCR_ROW_CONFLICT', 'OCR_EXTRA_ROW_CANDIDATE')",
+            (group_id,),
+        )
         for field_name, msg in conflicts:
             conn.execute(
                 """
@@ -788,6 +931,24 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
                 VALUES (?, ?, NULL, 'OCR_AI_CONFLICT', 'review', 'invoice', ?, ?, 0, ?)
                 """,
                 (db.new_id("iss"), group_id, field_name, f"{field_name}: {msg}", now),
+            )
+        for item_id, label, msg in row_conflicts:
+            conn.execute(
+                """
+                INSERT INTO validation_issues
+                (id, group_id, item_id, code, severity, category, field, message, acknowledged, created_at)
+                VALUES (?, ?, ?, 'OCR_ROW_CONFLICT', 'review', 'medicine', ?, ?, 0, ?)
+                """,
+                (db.new_id("iss"), group_id, item_id, label, f"{label}: {msg}", now),
+            )
+        for _pnum, msg in extra_candidates:
+            conn.execute(
+                """
+                INSERT INTO validation_issues
+                (id, group_id, item_id, code, severity, category, field, message, acknowledged, created_at)
+                VALUES (?, ?, NULL, 'OCR_EXTRA_ROW_CANDIDATE', 'review', 'medicine', 'item_name', ?, 0, ?)
+                """,
+                (db.new_id("iss"), group_id, msg, now),
             )
 
         # Keep raw & normalized invoice_number/GSTIN columns in sync without altering printed punctuation.
@@ -798,12 +959,21 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
                 (inv_raw, critical_fields.normalize_identifier_for_search(inv_raw), group_id),
             )
 
+    primary_engine = (
+        "paddleocr-js"
+        if bypassed_server_ocr == pages_scanned and pages_scanned > 0
+        else ("mixed" if bypassed_server_ocr > 0 else (next(iter(engines_used.values()), "none")))
+    )
     return {
-        "engine": engine.name,
-        "pages_scanned": len(pages),
+        "engine": primary_engine,
+        "engines_used": engines_used,
+        "bypassed_server_ocr": bypassed_server_ocr,
+        "pages_scanned": pages_scanned,
         "evidence_count": evidence_count,
         "ocr_rows": total_ocr_rows,
         "conflicts": len(conflicts),
+        "row_conflicts": len(row_conflicts),
+        "extra_row_candidates": len(extra_candidates),
     }
 
 

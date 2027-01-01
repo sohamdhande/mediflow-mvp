@@ -1,11 +1,21 @@
-const CACHE = 'mediflow-shell-v8';
+const CACHE = 'mediflow-shell-v9';
+const MODEL_CACHE_PREFIX = 'mediflow-ocr-';
 const PUBLIC_SHELL = ['/static/styles.css', '/manifest.webmanifest', '/static/icons/icon.svg'];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(PUBLIC_SHELL)));
   self.skipWaiting();
 });
 self.addEventListener('activate', (event) => {
-  event.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key)))));
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(
+        keys
+          // Preserve dedicated OCR model caches across app shell updates (IndexedDB is also preserved).
+          .filter((key) => key !== CACHE && !key.startsWith(MODEL_CACHE_PREFIX))
+          .map((key) => caches.delete(key))
+      )
+    )
+  );
   self.clients.claim();
 });
 self.addEventListener('fetch', (event) => {

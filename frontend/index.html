@@ -98,6 +98,32 @@
               <button class="button button-primary button-large scan-cta" id="extractBtn" type="button" disabled><span>✦</span> Scan invoices <span>→</span></button>
               <div class="muted small" id="extractHint" hidden></div>
             </div>
+            <div class="card ocr-engine-card" id="ocrEngineCard">
+              <div class="ocr-engine-head">
+                <div>
+                  <h3>On-device OCR (PaddleOCR)</h3>
+                  <p class="ocr-engine-sub" id="ocrEngineDesc">Optional offline engine stored on this device. Falls back to server Tesseract when not installed.</p>
+                </div>
+                <span class="ocr-badge" id="ocrEngineBadge">Checking…</span>
+              </div>
+              <div class="ocr-progress-wrap" id="ocrProgressWrap" hidden>
+                <div class="ocr-progress-bar"><div class="ocr-progress-fill" id="ocrProgressFill" style="width:0%"></div></div>
+                <div class="ocr-progress-text" id="ocrProgressText">0%</div>
+              </div>
+              <div class="ocr-error" id="ocrEngineError" hidden></div>
+              <div class="ocr-meta-grid" id="ocrEngineMeta" hidden>
+                <div><span class="ocr-meta-k">Model</span><span class="ocr-meta-v" id="ocrMetaVersion">—</span></div>
+                <div><span class="ocr-meta-k">Language</span><span class="ocr-meta-v" id="ocrMetaLang">—</span></div>
+                <div><span class="ocr-meta-k">Storage</span><span class="ocr-meta-v" id="ocrMetaStorage">—</span></div>
+                <div><span class="ocr-meta-k">Last ready</span><span class="ocr-meta-v" id="ocrMetaLastInit">—</span></div>
+              </div>
+              <div class="ocr-actions">
+                <button class="button button-secondary button-sm" id="ocrDownloadBtn" type="button">Download OCR engine (12.1 MB)</button>
+                <button class="button button-secondary button-sm" id="ocrCheckUpdateBtn" type="button" hidden>Check updates</button>
+                <button class="button button-secondary button-sm" id="ocrReinstallBtn" type="button" hidden>Reinstall</button>
+                <button class="text-button danger-text" id="ocrDeleteBtn" type="button" hidden>Delete models</button>
+              </div>
+            </div>
             <div class="notice notice-neutral" id="apiNotice" hidden>
               <strong>AI not connected.</strong> Set <code>GEMINI_API_KEY</code> in environment settings.
             </div>

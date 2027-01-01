@@ -437,3 +437,23 @@ body,.main-area,.topbar,.card,.upload-zone,.field input,.field select,.button,.m
 :root[data-theme="dark"] .evidence-warn{color:#f1ba55}
 .evidence-crop img{max-width:100%;max-height:76px;border-radius:6px;border:1px solid var(--line);background:#fff;display:block}
 .evidence-actions{display:flex;align-items:center;gap:6px}
+
+/* --- On-device PaddleOCR Engine Card (v0.6) --- */
+.ocr-engine-card{padding:14px 16px;margin-top:12px;display:grid;gap:10px}
+.ocr-engine-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.ocr-engine-head h3{margin:0;font-size:13px;font-weight:700;color:var(--ink)}
+.ocr-engine-sub{margin:3px 0 0;font-size:11px;color:var(--muted);line-height:1.4}
+.ocr-badge{font-size:10px;font-weight:700;padding:3px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.ocr-badge.ready{color:#0f7a53;border-color:rgba(16,185,129,.4);background:rgba(16,185,129,.1)}
+:root[data-theme="dark"] .ocr-badge.ready{color:#4ade80}
+.ocr-badge.warn{color:#b47412;border-color:rgba(229,174,73,.45);background:rgba(229,174,73,.1)}
+.ocr-badge.err{color:#dc2626;border-color:rgba(240,113,113,.45);background:rgba(240,113,113,.1)}
+.ocr-progress-wrap{display:grid;gap:4px}
+.ocr-progress-bar{height:7px;border-radius:999px;background:var(--soft);overflow:hidden;border:1px solid var(--line)}
+.ocr-progress-fill{height:100%;background:linear-gradient(90deg,#10b981,#34d399);transition:width .15s ease}
+.ocr-progress-text{font-size:11px;color:var(--muted)}
+.ocr-error{font-size:11px;color:#dc2626;background:rgba(240,113,113,.08);border:1px solid rgba(240,113,113,.3);border-radius:8px;padding:7px 10px}
+.ocr-meta-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:8px 10px;border-radius:8px;background:var(--soft);border:1px solid var(--line)}
+.ocr-meta-k{display:block;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.4px}
+.ocr-meta-v{display:block;font-size:11px;font-weight:600;color:var(--ink);word-break:break-word}
+.ocr-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}

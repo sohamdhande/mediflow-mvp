@@ -405,6 +405,147 @@ function renderPhotos() {
   $('step1').classList.toggle('done', count > 0 || Boolean(state.session));
 }
 
+// --- On-Device PaddleOCR Module (lazy-loaded) ---
+let paddleMod = null;
+let ocrInstalling = false;
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+async function loadPaddleModule() {
+  if (paddleMod) return paddleMod;
+  paddleMod = await import('/static/ocr-dist/paddle-client.js');
+  return paddleMod;
+}
+
+function renderOcrStatus(status, errMsg = null) {
+  const badge = $('ocrEngineBadge');
+  const desc = $('ocrEngineDesc');
+  const meta = $('ocrEngineMeta');
+  const dlBtn = $('ocrDownloadBtn');
+  const chkBtn = $('ocrCheckUpdateBtn');
+  const reBtn = $('ocrReinstallBtn');
+  const delBtn = $('ocrDeleteBtn');
+  const errEl = $('ocrEngineError');
+  if (!badge) return;
+
+  errEl.hidden = !errMsg;
+  if (errMsg) errEl.textContent = errMsg;
+
+  if (!status) {
+    badge.className = 'ocr-badge';
+    badge.textContent = 'Unavailable';
+    dlBtn.hidden = true;
+    chkBtn.hidden = true;
+    reBtn.hidden = true;
+    delBtn.hidden = true;
+    meta.hidden = true;
+    return;
+  }
+
+  const totalMb = formatBytes(status.manifest?.totalBytes || 12718080);
+  if (status.installed) {
+    badge.className = 'ocr-badge ready';
+    badge.textContent = status.workerReady ? 'Ready (local)' : 'Installed';
+    desc.textContent = status.updateAvailable
+      ? 'A newer OCR model version is available. Click Reinstall to update.'
+      : 'PaddleOCR runs locally in your browser. Models stay on this device across updates.';
+    meta.hidden = false;
+    $('ocrMetaVersion').textContent = status.installedManifest?.modelVersion || status.manifest?.modelVersion || '—';
+    $('ocrMetaLang').textContent = status.installedManifest?.language || 'en';
+    $('ocrMetaStorage').textContent = formatBytes(status.storedBytes);
+    $('ocrMetaLastInit').textContent = status.lastInitAt ? new Date(status.lastInitAt).toLocaleString() : 'On first scan';
+    dlBtn.hidden = true;
+    chkBtn.hidden = false;
+    reBtn.hidden = false;
+    delBtn.hidden = false;
+  } else {
+    badge.className = status.corrupted ? 'ocr-badge err' : 'ocr-badge warn';
+    badge.textContent = status.corrupted ? 'Repair needed' : 'Not installed';
+    desc.textContent = status.reason
+      ? `${status.reason} Download (${totalMb}) to store locally on this device.`
+      : `Optional download (${totalMb}) stored on this device. Runs OCR locally without server PaddleOCR.`;
+    meta.hidden = true;
+    dlBtn.hidden = false;
+    dlBtn.textContent = errMsg ? `Retry download (${totalMb})` : `Download OCR engine (${totalMb})`;
+    chkBtn.hidden = true;
+    reBtn.hidden = true;
+    delBtn.hidden = !status.corrupted;
+  }
+}
+
+async function refreshOcrStatus() {
+  if (!$('ocrEngineCard')) return;
+  try {
+    const mod = await loadPaddleModule();
+    renderOcrStatus(await mod.getOcrEngineStatus());
+  } catch (err) {
+    renderOcrStatus(null, `On-device OCR unavailable in this browser: ${err.message}`);
+  }
+}
+
+async function handleInstallOcr() {
+  if (ocrInstalling) return;
+  ocrInstalling = true;
+  const wrap = $('ocrProgressWrap');
+  const fill = $('ocrProgressFill');
+  const text = $('ocrProgressText');
+  const dlBtn = $('ocrDownloadBtn');
+  const reBtn = $('ocrReinstallBtn');
+  dlBtn.disabled = true;
+  reBtn.disabled = true;
+  wrap.hidden = false;
+  fill.style.width = '0%';
+  text.textContent = 'Starting download…';
+  $('ocrEngineError').hidden = true;
+  try {
+    const mod = await loadPaddleModule();
+    const status = await mod.installOcrEngine({
+      onProgress: (p) => {
+        const pct = Math.max(0, Math.min(100, Number(p.percent || 0)));
+        fill.style.width = `${pct}%`;
+        if (p.phase === 'downloading') {
+          text.textContent = `Downloading ${p.assetName || 'model'} — ${formatBytes(p.loadedBytes)} / ${formatBytes(p.totalBytes)} (${pct}%)`;
+        } else if (p.phase === 'verifying') {
+          text.textContent = `Verifying SHA-256 for ${p.assetName || 'model'}… (${pct}%)`;
+        } else if (p.phase === 'initializing') {
+          text.textContent = 'Initializing WebAssembly OCR engine…';
+        } else if (p.phase === 'installed') {
+          text.textContent = 'Download complete (100%)';
+        }
+      },
+    });
+    wrap.hidden = true;
+    renderOcrStatus(status);
+    toast('PaddleOCR downloaded and ready for local scanning.', 4000);
+  } catch (err) {
+    wrap.hidden = true;
+    let status = null;
+    try { status = await (await loadPaddleModule()).getOcrEngineStatus(); } catch {}
+    renderOcrStatus(status, err.message || 'Download failed.');
+    toast(`OCR download failed: ${err.message}`, 6000);
+  } finally {
+    dlBtn.disabled = false;
+    reBtn.disabled = false;
+    ocrInstalling = false;
+  }
+}
+
+async function handleDeleteOcr() {
+  if (!confirm('Delete downloaded PaddleOCR models from this device?')) return;
+  try {
+    const mod = await loadPaddleModule();
+    const status = await mod.removeOcrEngine();
+    renderOcrStatus(status);
+    toast('On-device OCR models deleted.');
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
 // --- Session Creation & Pipeline ---
 
 function setBusy(busy, label = 'Processing…') {
@@ -417,11 +558,34 @@ async function uploadSession(autoProcess) {
   if (state.uploading || !state.photos.length) return;
   state.uploading = true;
   const queue = [...state.photos];
-  setBusy(true, autoProcess ? 'Classifying, grouping & extracting…' : 'Uploading & grouping…');
   try {
+    // Step A: Run local on-device PaddleOCR page-by-page BEFORE backend starts classification/extraction.
+    let localOcrResults = null;
+    try {
+      const mod = await loadPaddleModule();
+      const ocrStatus = await mod.getOcrEngineStatus();
+      if (ocrStatus.installed) {
+        setBusy(true, 'Running on-device OCR…');
+        localOcrResults = await mod.runLocalOcrOnQueue(
+          queue.map((p) => p.file),
+          {
+            onPageProgress: ({ current, total }) => {
+              setBusy(true, `On-device OCR ${current}/${total}…`);
+            },
+          }
+        );
+        renderOcrStatus(await mod.getOcrEngineStatus());
+      }
+    } catch (ocrErr) {
+      localOcrResults = null;
+      toast(`On-device OCR skipped (${ocrErr.message}). Falling back to server OCR.`, 5000);
+    }
+
+    // Step B: Always upload with auto_process=false so client OCR can be persisted before pipeline starts.
+    setBusy(true, 'Uploading photos…');
     const form = new FormData();
     queue.forEach((p, idx) => form.append('files', p.file, p.file.name || `page-${idx+1}.jpg`));
-    form.append('auto_process', autoProcess ? 'true' : 'false');
+    form.append('auto_process', 'false');
     const signature = JSON.stringify(queue.map(p => p.url));
     if (state.uploadSignature !== signature) {
       state.uploadSignature = signature;
@@ -430,10 +594,24 @@ async function uploadSession(autoProcess) {
     form.append('idempotency_key', state.uploadKey);
 
     let fresh = await apiFetch('/api/sessions', {method: 'POST', body: form});
+
+    // Step C: Persist client-side PaddleOCR results BEFORE calling classify/extract.
+    if (Array.isArray(localOcrResults) && localOcrResults.length > 0) {
+      setBusy(true, 'Saving OCR results…');
+      await apiFetch(`/api/sessions/${fresh.id}/ocr-results`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({results: localOcrResults}),
+      });
+    }
+
+    // Step D: Continue classification & extraction.
     if (['uploaded', 'failed'].includes(fresh.status)) {
+      setBusy(true, 'Grouping invoices…');
       fresh = await apiFetch(`/api/sessions/${fresh.id}/classify`, {method: 'POST'});
     }
     if (autoProcess && fresh.status === 'grouped') {
+      setBusy(true, 'Extracting medicines…');
       fresh = await apiFetch(`/api/sessions/${fresh.id}/extract`, {method: 'POST'});
     }
     queue.forEach((p) => URL.revokeObjectURL(p.url));
@@ -944,6 +1122,13 @@ function wireEvents() {
 
   $('extractBtn').addEventListener('click', () => uploadSession(true));
   $('uploadOnlyBtn').addEventListener('click', () => uploadSession(false));
+  $('ocrDownloadBtn')?.addEventListener('click', handleInstallOcr);
+  $('ocrReinstallBtn')?.addEventListener('click', handleInstallOcr);
+  $('ocrDeleteBtn')?.addEventListener('click', handleDeleteOcr);
+  $('ocrCheckUpdateBtn')?.addEventListener('click', async () => {
+    await refreshOcrStatus();
+    toast('Checked OCR model version.');
+  });
 
   // Session actions
   $('reclassifySessionBtn').addEventListener('click', async () => {
@@ -1242,6 +1427,7 @@ async function init() {
   if (!ok) return;
   await loadTemplates();
   checkHealth();
+  refreshOcrStatus();
   if (isCameraMode()) {
     await detectCameraPermission();
     const alreadyPrompted = sessionStorage.getItem('mediflow_camera_prompted') === '1';

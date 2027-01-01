@@ -1,0 +1,91 @@
+import { PaddleOCR } from '@paddleocr/paddleocr-js';
+import { ORT_WASM_PATHS } from './model-manifest.js';
+
+let ocrInstance = null;
+let detBlobUrl = null;
+let recBlobUrl = null;
+
+function revokeUrls() {
+  if (detBlobUrl) {
+    URL.revokeObjectURL(detBlobUrl);
+    detBlobUrl = null;
+  }
+  if (recBlobUrl) {
+    URL.revokeObjectURL(recBlobUrl);
+    recBlobUrl = null;
+  }
+}
+
+async function disposeInstance() {
+  if (ocrInstance) {
+    try {
+      await ocrInstance.dispose();
+    } catch {
+      // Ignore dispose errors
+    }
+    ocrInstance = null;
+  }
+  revokeUrls();
+}
+
+self.addEventListener('message', async (event) => {
+  const { id, type, payload } = event.data || {};
+  try {
+    if (type === 'init') {
+      await disposeInstance();
+      const { detBytes, recBytes, detModelName, recModelName, numThreads = 1 } = payload;
+      detBlobUrl = URL.createObjectURL(new Blob([detBytes], { type: 'application/x-tar' }));
+      recBlobUrl = URL.createObjectURL(new Blob([recBytes], { type: 'application/x-tar' }));
+
+      ocrInstance = await PaddleOCR.create({
+        textDetectionModelName: detModelName || 'PP-OCRv5_mobile_det',
+        textDetectionModelAsset: { url: detBlobUrl },
+        textRecognitionModelName: recModelName || 'en_PP-OCRv5_mobile_rec',
+        textRecognitionModelAsset: { url: recBlobUrl },
+        textDetectionBatchSize: 1,
+        textRecognitionBatchSize: 4,
+        worker: false, // We are already inside a dedicated Web Worker
+        ortOptions: {
+          backend: 'wasm',
+          wasmPaths: payload.wasmPaths || ORT_WASM_PATHS,
+          numThreads,
+          simd: true,
+          proxy: false,
+        },
+      });
+
+      const summary = ocrInstance.getInitializationSummary?.() || null;
+      self.postMessage({ id, ok: true, result: { initialized: true, summary } });
+      return;
+    }
+
+    if (type === 'predict') {
+      if (!ocrInstance) {
+        throw new Error('PaddleOCR worker is not initialized.');
+      }
+      const { imageBitmap, params } = payload;
+      const results = await ocrInstance.predict(imageBitmap, params || {});
+      if (imageBitmap && typeof imageBitmap.close === 'function') {
+        imageBitmap.close();
+      }
+      const first = Array.isArray(results) ? results[0] : results;
+      self.postMessage({ id, ok: true, result: first });
+      return;
+    }
+
+    if (type === 'dispose') {
+      await disposeInstance();
+      self.postMessage({ id, ok: true, result: { disposed: true } });
+      return;
+    }
+
+    throw new Error(`Unknown OCR worker message type: ${type}`);
+  } catch (err) {
+    self.postMessage({
+      id,
+      ok: false,
+      error: err?.message || String(err),
+    });
+  }
+});
+

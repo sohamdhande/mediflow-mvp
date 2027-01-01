@@ -93,7 +93,9 @@ async def security_headers_middleware(request: Request, call_next):
         "default-src 'self'; img-src 'self' data: blob:; "
         "style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; "
         "font-src 'self' https://fonts.gstatic.com; "
-        "script-src 'self'; connect-src 'self'; "
+        "script-src 'self' 'wasm-unsafe-eval'; "
+        "worker-src 'self' blob:; "
+        "connect-src 'self' blob: https://paddle-model-ecology.bj.bcebos.com; "
         "frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
     )
     path = request.url.path
@@ -148,6 +150,28 @@ def static_icon() -> FileResponse:
 @app.get("/static/app.js")
 def static_app_js(_user: dict[str, str] = Depends(require_user)) -> FileResponse:
     return FileResponse(FRONTEND / "app.js", media_type="application/javascript")
+
+
+@app.get("/static/ocr-dist/{filepath:path}")
+def static_ocr_dist(filepath: str, _user: dict[str, str] = Depends(require_user)) -> FileResponse:
+    """Serve Vite-built PaddleOCR module worker and ONNX Runtime WebAssembly assets."""
+    if not filepath or ".." in filepath or "\\" in filepath or filepath.startswith("/"):
+        raise HTTPException(status_code=400, detail="Invalid OCR asset path.")
+    base_dir = (FRONTEND / "ocr-dist").resolve()
+    target = (base_dir / filepath).resolve()
+    if not str(target).startswith(str(base_dir) + "/") or not target.is_file():
+        raise HTTPException(status_code=404, detail="OCR asset not found.")
+    suffix = target.suffix.lower()
+    media = {
+        ".js": "application/javascript",
+        ".mjs": "application/javascript",
+        ".wasm": "application/wasm",
+        ".json": "application/json",
+    }.get(suffix)
+    if not media:
+        raise HTTPException(status_code=403, detail="Disallowed OCR asset type.")
+    headers = {"Cache-Control": "private, max-age=604800, immutable"} if suffix == ".wasm" else {}
+    return FileResponse(target, media_type=media, headers=headers)
 
 
 @app.get("/templates/{filename}")
@@ -338,6 +362,129 @@ async def extract_session_route(
 ) -> dict[str, Any]:
     verify_same_origin(request)
     return await run_in_threadpool(pipeline.extract_session, session_id)
+
+
+class ClientOcrLinePayload(BaseModel):
+    text: str = Field(max_length=2000)
+    confidence: float = Field(ge=0.0, le=1.0)
+    poly: list[list[float]] = Field(default_factory=list, max_length=16)
+    orig_poly: list[list[float]] = Field(default_factory=list, max_length=16)
+    bbox: list[int] = Field(min_length=4, max_length=4)
+    orig_bbox: list[int] = Field(min_length=4, max_length=4)
+
+
+class ClientOcrPagePayload(BaseModel):
+    upload_order: int = Field(ge=1, le=200)
+    image_sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    engine: str = Field(default="paddleocr-js", pattern=r"^paddleocr-js$")
+    model_version: str = Field(min_length=1, max_length=128)
+    det_model: str = Field(default="PP-OCRv5_mobile_det", max_length=128)
+    rec_model: str = Field(default="en_PP-OCRv5_mobile_rec", max_length=128)
+    coordinate_system: str = Field(default="xyxy_pixel_top_left", max_length=64)
+    width: int = Field(ge=1, le=16000)
+    height: int = Field(ge=1, le=16000)
+    orig_width: int = Field(ge=1, le=16000)
+    orig_height: int = Field(ge=1, le=16000)
+    lines: list[ClientOcrLinePayload] = Field(default_factory=list, max_length=5000)
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    runtime: dict[str, Any] = Field(default_factory=dict)
+
+
+class ClientOcrResultsRequest(BaseModel):
+    results: list[ClientOcrPagePayload] = Field(min_length=1, max_length=100)
+
+
+@app.post("/api/sessions/{session_id}/ocr-results")
+def save_client_ocr_results(
+    session_id: str,
+    payload: ClientOcrResultsRequest,
+    request: Request,
+    user: dict[str, str] = Depends(require_user),
+) -> dict[str, Any]:
+    """
+    Persist on-device PaddleOCR results matched strictly by (upload_order, image_sha256).
+    Never trusts browser-supplied photo IDs. Idempotent via INSERT OR REPLACE on ocr_cache.
+    """
+    verify_same_origin(request)
+    now = db.utc_now()
+    saved_ids: list[str] = []
+
+    with db.get_conn(write=True) as conn:
+        srow = conn.execute("SELECT id, created_by FROM scan_sessions WHERE id = ?", (session_id,)).fetchone()
+        if not srow:
+            raise HTTPException(status_code=404, detail="Scan session not found.")
+        if srow["created_by"] != user["username"] and user.get("role") != "admin":
+            raise HTTPException(status_code=403, detail="You do not own this scan session.")
+
+        photos = conn.execute(
+            "SELECT id, upload_order, sha256 FROM uploaded_photos WHERE session_id = ? ORDER BY upload_order",
+            (session_id,),
+        ).fetchall()
+        by_order = {int(r["upload_order"]): r for r in photos}
+        if len(payload.results) > len(photos):
+            raise HTTPException(status_code=400, detail="OCR results exceed session photo count.")
+
+        for page_res in payload.results:
+            photo_row = by_order.get(page_res.upload_order)
+            if not photo_row:
+                raise HTTPException(status_code=400, detail=f"No photo at upload_order {page_res.upload_order}.")
+            if page_res.image_sha256.lower() != str(photo_row["sha256"]).lower():
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Image SHA-256 mismatch at upload_order {page_res.upload_order}.",
+                )
+            lines_payload = []
+            full_text_lines = []
+            for ln in page_res.lines:
+                x1, y1, x2, y2 = ln.bbox
+                ox1, oy1, ox2, oy2 = ln.orig_bbox
+                if not (0 <= x1 <= x2 <= page_res.width and 0 <= y1 <= y2 <= page_res.height):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid bbox coordinates on upload_order {page_res.upload_order}.",
+                    )
+                if not (0 <= ox1 <= ox2 <= page_res.orig_width and 0 <= oy1 <= oy2 <= page_res.orig_height):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid orig_bbox coordinates on upload_order {page_res.upload_order}.",
+                    )
+                full_text_lines.append(ln.text)
+                lines_payload.append({
+                    "text": ln.text,
+                    "bbox": ln.bbox,
+                    "orig_bbox": ln.orig_bbox,
+                    "poly": ln.poly,
+                    "orig_poly": ln.orig_poly,
+                    "confidence": ln.confidence,
+                    "words": [],
+                })
+
+            stored = {
+                "engine": "paddleocr-js",
+                "model_version": page_res.model_version,
+                "det_model": page_res.det_model,
+                "rec_model": page_res.rec_model,
+                "coordinate_system": page_res.coordinate_system,
+                "page_number": page_res.upload_order,
+                "width": page_res.width,
+                "height": page_res.height,
+                "orig_width": page_res.orig_width,
+                "orig_height": page_res.orig_height,
+                "full_text": "\n".join(full_text_lines),
+                "words": [],
+                "lines": lines_payload,
+                "metrics": page_res.metrics,
+                "runtime": page_res.runtime,
+                "warnings": [],
+            }
+            photo_id = photo_row["id"]
+            conn.execute(
+                "INSERT OR REPLACE INTO ocr_cache (photo_id, engine, result_json, created_at) VALUES (?, ?, ?, ?)",
+                (photo_id, "paddleocr-js", db.json_dumps(stored), now),
+            )
+            saved_ids.append(photo_id)
+
+    return {"session_id": session_id, "saved": len(saved_ids), "matched_photo_ids": saved_ids}
 
 
 @app.get("/api/photos/{photo_id}")
