@@ -155,6 +155,57 @@ def spreadsheet_cell(value):
     return text
 
 
+def _strip_percent(value: Any) -> str:
+    text = "" if value is None else str(value).strip()
+    if text.endswith("%"):
+        candidate = text[:-1].strip()
+        if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", candidate):
+            return candidate
+    return text
+
+
+def _derived_export_taxes(header: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Derive exact per-row GST amounts at export time only when unprinted on rows and verified by footer totals."""
+    from decimal import ROUND_HALF_UP
+    from backend.validation import derive_line_taxes_exact, to_decimal
+
+    if not items:
+        return {}
+    taxable_total = to_decimal(header.get("taxable_total"))
+    net_sum = sum((to_decimal(it.get("net_amount")) or Decimal("0")) for it in items)
+    base_key = "net_amount" if (
+        taxable_total is not None
+        and all(to_decimal(it.get("net_amount")) is not None for it in items)
+        and abs(net_sum - taxable_total) <= Decimal("0.05")
+    ) else "taxable_value"
+    derived: dict[str, list[str]] = {}
+    for amt_key, rate_key, hdr_key in (
+        ("cgst_amount", "cgst_rate", "cgst_total"),
+        ("sgst_amount", "sgst_rate", "sgst_total"),
+        ("igst_amount", "igst_rate", "igst_total"),
+    ):
+        if any(str(it.get(amt_key) or "").strip() for it in items):
+            continue
+        hdr_tax = to_decimal(header.get(hdr_key))
+        if hdr_tax is None or hdr_tax <= 0:
+            continue
+        rates = {to_decimal(_strip_percent(it.get(rate_key))) for it in items if str(it.get(rate_key) or "").strip()}
+        if len(rates) > 1:
+            continue
+        if len(rates) == 1:
+            rate = next(iter(rates))
+            if rate is None or rate <= 0:
+                continue
+            base_sum = sum((to_decimal(it.get(base_key)) or Decimal("0")) for it in items)
+            expected = (base_sum * rate / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if abs(expected - hdr_tax) > Decimal("0.05"):
+                continue
+        alloc = derive_line_taxes_exact(items, hdr_tax, base_key=base_key)
+        if all(x is not None for x in alloc) and sum(alloc, Decimal("0")) == hdr_tax:
+            derived[f"item.{amt_key}"] = [f"{x:.2f}" for x in alloc]
+    return derived
+
+
 def build_rows_for_template(
     *,
     template: dict[str, Any],
@@ -167,6 +218,7 @@ def build_rows_for_template(
     mapping: dict[str, str] = template.get("mapping") or {}
     raw_code_map = (supplier or {}).get("product_code_map") or {}
     code_map = {str(k).strip().lower(): str(v).strip() for k, v in raw_code_map.items() if str(v).strip()}
+    derived_taxes = _derived_export_taxes(header, items)
 
     output_rows: list[list[str]] = []
     seq_start, seq_step = 10, 10
@@ -183,7 +235,9 @@ def build_rows_for_template(
                 width = len(sample.strip()) if sample.strip().isdigit() else 6
                 row.append(str(seq_start + seq_step * idx).zfill(width))
             else:
-                val = _get_field_value(source, header, item, code_map)
+                val = derived_taxes[source][idx] if source in derived_taxes else _get_field_value(source, header, item, code_map)
+                if source in ("item.cgst_rate", "item.sgst_rate", "item.igst_rate"):
+                    val = _strip_percent(val)
                 if source in ("header.invoice_date", "header.due_date"):
                     val = _date_for_export(val, template.get("date_format") or (supplier or {}).get("default_date_format"))
                 if source in ("header.invoice_number", "header.supplier_gstin", "header.buyer_gstin", "item.batch_number"):

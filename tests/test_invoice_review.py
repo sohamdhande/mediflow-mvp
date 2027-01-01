@@ -63,9 +63,28 @@ def test_recover_seven_rows_and_keep_the_invoice_incomplete():
     assert page.header.invoice_total is None
     assert page.header.order_number == "2515"
     status, issues, missing = _check(page)
-    assert (status, missing) == ("error", [2, 3])
+    assert (status, missing) == ("review", [2, 3])
     assert [i["code"] for i in issues] == ["MISSING_PAGES"]
     assert "MISSING_PAYABLE" in {i["code"] for i in _check(page, 1)[1]}
+
+
+def test_missing_pages_can_be_confirmed_approved_and_exported(client):
+    group = _read_rows(_scan(1))
+    gid = group["id"]
+    with db.get_conn(write=True) as conn:
+        conn.execute("UPDATE invoice_groups SET expected_total_pages=3 WHERE id=?", (gid,))
+        pipeline._validate_in_conn(conn, gid)
+    group = db.get_group_detail(gid)
+    assert group["missing_pages"] == [2, 3]
+    mp_issue = next(i for i in group["issues"] if i["code"] == "MISSING_PAGES")
+    assert mp_issue["severity"] == "review"
+    assert not mp_issue["requires_correction"]
+    assert client.post(f"/api/issues/{mp_issue['id']}/acknowledge").status_code == 200
+    for iss in db.get_group_detail(gid)["issues"]:
+        if not iss["acknowledged"]:
+            assert client.post(f"/api/issues/{iss['id']}/acknowledge").status_code == 200
+    assert client.post(f"/api/groups/{gid}/approve", json={}).status_code == 200
+    assert client.post(f"/api/groups/{gid}/export?format=csv").status_code == 200
 
 
 @pytest.mark.parametrize("problem", ["footer", "shift", "partial", "conflicting_code", "bonus", "bad_math"])

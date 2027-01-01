@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 import re
 import shutil
 import subprocess
 
 from PIL import Image, ImageOps
+
+logger = logging.getLogger(__name__)
 
 VOCABULARY = set("""
 invoice gst gstin cgst sgst igst date ltd supply amount code address total road pharma tax bill state
@@ -19,10 +22,10 @@ gross scheme hsn ptr pts mfg exp free disc grand payable product pharmaceuticals
 
 def _score(image: Image.Image, binary: str) -> tuple[int, int]:
     data = io.BytesIO()
-    image.save(data, format="PNG")
+    image.save(data, format="PNG", compress_level=1)
     result = subprocess.run(
         [binary, "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv"],
-        input=data.getvalue(), capture_output=True, check=True, timeout=10,
+        input=data.getvalue(), capture_output=True, check=True, timeout=30,
         env={**os.environ, "OMP_THREAD_LIMIT": "1"},
     )
     words = []
@@ -41,17 +44,22 @@ def reading_rotation(image: Image.Image) -> tuple[int, str | None]:
     binary = shutil.which("tesseract")
     if not binary:
         return 0, "Auto-rotation unavailable. Check page direction."
+    # 1200px keeps strong invoice-word recall while cutting Tesseract time on constrained CPUs.
     sample = ImageOps.grayscale(image)
-    sample.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+    sample.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
     scores = {}
+    timed_out = []
     for angle in (0, 90, 270, 180):
         try:
             scores[angle] = _score(sample.rotate(angle, expand=True) if angle else sample, binary)
-        except (OSError, subprocess.SubprocessError, ValueError):
-            # A timeout on a sideways view must not discard a successful reading.
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            # A timeout on one view must not discard a successful reading, but log it clearly.
+            timed_out.append(angle)
+            logger.warning("orientation check failed at %d°: %s", angle, type(exc).__name__)
             continue
         score, hits = scores[angle]
-        if hits >= 8 and score >= 80 and (angle == 0 or hits >= 14) and all(score > other * 1.6 for a, (other, _) in scores.items() if a != angle):
+        if hits >= 8 and score >= 80 and (angle == 0 or hits >= 10) and all(score > other * 1.6 for a, (other, _) in scores.items() if a != angle):
+            logger.info("orientation selected %d° early (scores=%s)", angle, scores)
             return (angle, f"Rotated {angle}° counterclockwise using local text recognition") if angle else (0, None)
     if len(scores) < 2:
         return 0, "Auto-rotation unavailable. Check page direction."
@@ -59,7 +67,12 @@ def reading_rotation(image: Image.Image) -> tuple[int, str | None]:
     score, hits = scores[best]
     ratio = 1.35 if hits >= 5 else 1.6
     if hits < 3 or score < max(25, scores[second][0] * ratio):
+        if timed_out:
+            logger.warning("orientation uncertain after timeout(s) at %s (scores=%s)", timed_out, scores)
+            return 0, "Auto-rotation timed out while checking page direction. Check page direction and retry."
+        logger.info("orientation uncertain (scores=%s)", scores)
         return 0, "Uncertain text orientation. Check page direction and image clarity."
     if best:
+        logger.info("orientation selected %d° (scores=%s)", best, scores)
         return best, f"Rotated {best}° counterclockwise using local text recognition"
     return 0, None

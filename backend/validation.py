@@ -154,9 +154,9 @@ def validate_group(
         issues.append(
             _issue(
                 code="MISSING_PAGES",
-                severity="error",
+                severity="review",
                 category="completeness",
-                message=f"Missing invoice page(s): {', '.join(str(p) for p in missing_pages)}. Scan all invoice pages together before approval.",
+                message=f"Missing invoice page(s): {', '.join(str(p) for p in missing_pages)}. Confirm to approve this partial bill, or rescan all pages together.",
             )
         )
 
@@ -244,7 +244,7 @@ def validate_group(
         issues.append(
             _issue(
                 code="DUPLICATE_INVOICE_IN_HISTORY",
-                severity="error",
+                severity="review",
                 category="duplicate",
                 field="invoice_number",
                 message=(

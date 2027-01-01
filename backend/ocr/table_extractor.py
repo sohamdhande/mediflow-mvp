@@ -202,29 +202,49 @@ def _cell_rows(result: OcrPageResult, photo_id: str | None) -> list[StructuredMe
                     and EXP_DATE_RE.fullmatch(l.text.strip())), key=cy)
     if len(dates) < 2:
         return []
+    desc_hdr = next((l for l in headers if re.search(r"desc|product|particular|item\s*name|medicine", l.text, re.I)), None)
+    name_offset = (cy(desc_hdr) - cy(exp)) if desc_hdr else 0.0
+    code_name_re = re.compile(r"^(?:([A-Z]{2,4}\d{5,8})\s+)?(?:(\d{6,8})\s+)?([A-Za-z]{3}.*)$")
     rows = []
     for date in dates:
-        nearby = [l for l in lines if abs(cy(l) - cy(date)) < .65 * h and cx(l) < cx(date)]
+        nearby = [l for l in lines if abs(cy(l) - cy(date)) < .9 * h and cx(l) < cx(date)]
         batches = [l for l in nearby if abs(l.bbox[2] - batch.bbox[2]) < 1.5 * h
                    and re.fullmatch(r"(?=.*\d)[\w/-]{4,}", l.text.strip().split()[-1] if l.text.strip() else "")]
-        names = [l for l in nearby if l.bbox[0] < batch.bbox[0] - 3 * h and re.match(r"[A-Za-z]{3}", l.text)]
+        names = [
+            l for l in lines
+            if cx(l) < cx(date)
+            and abs(cy(l) - (cy(date) + name_offset)) < .75 * h
+            and l.bbox[0] < batch.bbox[0] - 3 * h
+            and (not desc_hdr or (l.bbox[0] < desc_hdr.bbox[2] and l.bbox[2] > desc_hdr.bbox[0]))
+            and code_name_re.match(l.text.strip())
+        ]
         if len(batches) != 1 or not names:
             return []
-        code, name = batches[0], min(names, key=cx)
+        code = batches[0]
+        # Pick the description closest vertically to the skewed row line, never by leftmost x.
+        name = min(names, key=lambda l: abs(cy(l) - (cy(date) + name_offset)))
+        m_cn = code_name_re.match(name.text.strip())
         rows.append(StructuredMedicineRow(
             source_page=result.page_number, source_photo_id=photo_id, row_number=len(rows) + 1,
-            item_name_raw=name.text.strip(), batch_number_raw=code.text.split()[-1],
+            item_code_raw=m_cn.group(1) if m_cn else None,
+            hsn_code_raw=m_cn.group(2) if m_cn else None,
+            item_name_raw=m_cn.group(3).strip() if m_cn else name.text.strip(),
+            batch_number_raw=code.text.split()[-1],
             expiry_date_raw=date.text.strip(), name_fragment=True,
             bbox=[name.bbox[0], min(name.bbox[1], date.bbox[1]), date.bbox[2], max(name.bbox[3], date.bbox[3])],
             ocr_confidence=min(name.confidence, code.confidence, date.confidence),
         ))
     # Skew moves distant columns vertically. Require a complete ordered column
     # and check every offset before using even one cell as independent evidence.
-    columns = [("PTR", "ptr_raw"), ("QTY", "invoice_quantity_raw"), ("RATE/PTS", "pts_raw")]
+    columns = [
+        (re.compile(r"^(?:PTR|(?:PRICE\s*)?T\.?P\.?)$", re.I), "ptr_raw"),
+        (re.compile(r"^(?:QTY|SALE\s*QTY)$", re.I), "invoice_quantity_raw"),
+        (re.compile(r"^RATE/PTS$", re.I), "pts_raw"),
+    ]
     if any(re.fullmatch(r"TP\s*/\s*PTR Value", l.text, re.I) for l in headers):
-        columns.append(("TRADE", "billing_rate_raw"))
-    for label, attr in columns:
-        header = next((l for l in headers if l.text.strip().upper() == label), None)
+        columns.append((re.compile(r"^TRADE$", re.I), "billing_rate_raw"))
+    for pat, attr in columns:
+        header = next((l for l in headers if pat.fullmatch(l.text.strip())), None)
         if not header:
             continue
         cells = sorted((l for l in lines if l.bbox[1] >= header.bbox[3]
@@ -298,14 +318,15 @@ def extract_table_rows_from_ocr(
 
 
 def reconcile_trade_prices(items, result: OcrPageResult) -> bool:
-    """Distinguish printed unit trade prices from extended TP/PTR values."""
+    """Distinguish printed unit trade prices from extended TP/PTR values and fill missing PTR from exact OCR cells."""
     from backend.validation import to_decimal
 
     if not items:
         return False
     labels = {re.sub(r"\s+", "", line.text.upper()) for line in result.lines}
     extended = {"TRADE", "TP/PTRVALUE", "PTS"}.issubset(labels)
-    if not extended and "RATE/PTS" not in labels:
+    has_tp = any(re.fullmatch(r"PTR|(?:PRICE)?T\.?P\.?", lab) for lab in labels)
+    if not extended and "RATE/PTS" not in labels and not has_tp:
         return False
     rows = _cell_rows(result, None)
     if not rows or len(rows) != len(items):
@@ -314,6 +335,11 @@ def reconcile_trade_prices(items, result: OcrPageResult) -> bool:
     for row, item in zip(rows, items):
         rate, ptr = to_decimal(item.billing_rate), to_decimal(item.ptr)
         same_batch = item.batch_number and row.batch_number_raw == item.batch_number
+        ocr_ptr = to_decimal(row.ptr_raw)
+        if ptr is None and same_batch and ocr_ptr is not None and (rate is None or ocr_ptr >= rate):
+            item.ptr = row.ptr_raw
+            ptr = ocr_ptr
+            changed = True
         if (row.pts_raw and not item.pts and rate and rate == to_decimal(row.pts_raw)
                 and (same_batch or (row.item_name_raw == item.item_name and row.invoice_quantity_raw
                                     and row.invoice_quantity_raw == item.invoice_quantity))):

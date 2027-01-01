@@ -997,7 +997,7 @@ def acknowledge_issue_route(
         if row["code"] == "OCR_AI_CONFLICT":
             raise HTTPException(409, "Choose the printed value or keep the invoice header in OCR evidence.")
         if row["code"] in CORRECTION_REQUIRED:
-            raise HTTPException(409, "Correct the extracted values or supply missing pages before approval.")
+            raise HTTPException(409, "Correct the extracted values before approval.")
         conn.execute(
             "UPDATE validation_issues SET acknowledged = 1, acknowledged_by = ?, acknowledged_at = ? WHERE id = ?",
             (user["username"], db.utc_now(), issue_id),
@@ -1121,8 +1121,6 @@ def export_group_route(
             raise HTTPException(409, "Select this template and approve the invoice before export.")
         if group["is_non_invoice"] or any(b["status"] != "succeeded" for b in group["batches"]):
             raise HTTPException(status_code=409, detail="Export blocked: finish extraction first.")
-        if group.get("missing_pages"):
-            raise HTTPException(409, "Export blocked. Scan all invoice pages together.")
         if not group.get("items"):
             raise HTTPException(status_code=400, detail="Export blocked: invoice has no medicine items.")
         if any(not issue["acknowledged"] for issue in group["issues"]):

@@ -970,7 +970,7 @@ function renderSelectedGroup() {
 
   $('archiveLinks').innerHTML = (g.exports || []).map(ex =>
     `<a href="/api/exports/${ex.id}/download" download>${escapeHtml(ex.filename)} · ${escapeHtml(ex.created_at)}</a>`).join('');
-  const incomplete = g.is_non_invoice || !g.items?.length || g.missing_pages?.length ||
+  const incomplete = g.is_non_invoice || !g.items?.length ||
     g.status === 'cancelled' || batches.some(b => b.status !== 'succeeded');
   const canExport = ['approved','exported'].includes(g.status) && !openIssues.length && !incomplete;
   $('exportReadyText').textContent = canExport ? 'Approved and ready to export' : openIssues.length ? 'Resolve the checks above before approval' : 'Review and approve before exporting';

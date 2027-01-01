@@ -454,7 +454,7 @@ def test_discount_table_recovers_noisy_ocr_lines_and_filters_bad_fg_code():
         batches=[{"batch_index": 0, "status": "succeeded", "page_numbers": [1]}],
         items=[dict(it.model_dump(), id=str(i)) for i, it in enumerate(bad.items)],
     )
-    assert status == "error"  # only because pages 2 and 3 are missing
+    assert status == "review"  # pages 2 and 3 missing, Row 2 blank code, Row 3 smudged PTR (all reviewable)
     assert missing == [2, 3]
     codes = {i["code"] for i in issues}
     assert codes == {"MISSING_PAGES", "MISSING_ITEM_CODE", "PRICE_RATIO_OUTLIER"}
@@ -465,4 +465,236 @@ def test_discount_table_rejects_unpunctuated_integer_line_and_bad_dominant_code(
 
     # Pure integer tokens must never be divided by 100 as cents.
     assert _read_line("1 ACME 100 60 6000 50 3000 2.50% 2.50% 3000") is None
+
+
+def test_discount_table_repairs_disc_pct_placed_in_bonus_and_shifted_header_totals():
+    from backend.ocr.discount_table import reconcile_table
+    from backend.schemas import SinglePageResponse
+
+    lines = [
+        "1 FG000258 30042019 ACCUZON PLUS 1.5 GM PRBP VIAL CSDP26115 08/2028 0.00 249.50 190.10 171.09 60 10,265.40 80 8,212.32 2.50% 2.50% 0.00% 2,053.08",
+        "2 FG000256 30042019 ACCUZON PLUS 375 MPL VIAL 18260234A 12/2027 0.00 84.13 64.10 57.69 50 2,884.50 54 1,557.63 2.50% 2.50% 0.00% 1,326.87",
+        "3 FG000257 30042019 ACCUZON PLUS 750 MPL VIAL 18263921B 07/2028 0.00 130.31 99.28 89.35 30 2,680.50 54 1,447.47 2.50% 2.50% 0.00% 1,233.03",
+        "4 FG011152 30049099 BIONECT MPL 15GM 18264203A 08/2029 0.00 199.65 152.11 136.90 10 1,369.00 9 123.21 2.50% 2.50% 0.00% 1,245.79",
+        "5 FG016287 30043912 MACPRED 125 SRHPL VIAL MFDF03 08/2028 0.00 399.28 304.22 273.80 25 6,845.00 28 1,916.60 2.50% 2.50% 0.00% 4,928.40",
+        "6 FG013657 30042019 MACTAX 1 GM MPL VIAL 18264953A 10/2028 0.00 42.93 32.71 29.44 50 1,472.00 16 235.52 2.50% 2.50% 0.00% 1,236.48",
+        "7 FG000284 30042019 ZONAMAX ES MPL VIAL 18264580A 09/2028 0.00 303.18 230.99 207.89 20 4,157.80 67 2,785.73 2.50% 2.50% 0.00% 1,372.07",
+        "TOTAL: 29,674.20 16,278.48 13,395.72",
+        "CGST 2.50 % 13,395.72 334.89",
+        "SGST 2.50 % 13,395.72 334.89",
+    ]
+    # Exact failure pattern from screenshot: DISC % in bonus_quantity, discount_percent=0.00,
+    # shifted nets ending in subtotal 13395.72, gross in taxable_total, taxable in cgst/sgst/invoice_total, cgst in igst_total.
+    sideways = SinglePageResponse.model_validate({
+        "doc_type": "invoice_header",
+        "page_number": 1,
+        "total_pages": 3,
+        "header": {
+            "supplier_name": "MACLEODS PHARMACEUTICALS LTD",
+            "supplier_gstin": "27AAACM4100C1Z9",
+            "invoice_number": "2614021284-15",
+            "invoice_date": "30/12/2026",
+            "buyer_name": "SARASWATI MEDICAL & GENERAL STORES",
+            "buyer_gstin": "27AANFS0213N1ZZ",
+            "taxable_total": "29674.20",
+            "cgst_total": "13395.72",
+            "sgst_total": "13395.72",
+            "igst_total": "334.89",
+            "invoice_total": "13395.72",
+        },
+        "items": [
+            {"source_page": 1, "row_number": 1, "material_code": "30042019", "item_name": "ACCUZON PLUS 1.5 GM", "hsn_code": "PR6P", "batch_number": "CSDP26115", "expiry_date": "08/2028", "invoice_quantity": "60", "paid_quantity": "60", "bonus_quantity": "80", "discount_percent": "0.00", "billing_rate": "171.09", "ptr": "190.10", "net_amount": "2053.08"},
+            {"source_page": 1, "row_number": 2, "material_code": "30042019", "item_name": "ACCUZON PLUS 375", "batch_number": "18260234A", "expiry_date": "12/2027", "invoice_quantity": "50", "paid_quantity": "50", "bonus_quantity": "54", "discount_percent": "0.00", "billing_rate": "57.69", "ptr": "64.10", "net_amount": "1326.87"},
+            {"source_page": 1, "row_number": 3, "material_code": "30042019", "item_name": "ACCUZON PLUS 750", "batch_number": "18269321B", "expiry_date": "07/2028", "invoice_quantity": "30", "paid_quantity": "30", "bonus_quantity": "54", "discount_percent": "0.00", "billing_rate": "89.35", "ptr": "99.28", "net_amount": "1245.79"},
+            {"source_page": 1, "row_number": 4, "material_code": "30049099", "item_name": "BIONECT", "batch_number": "18264203A", "expiry_date": "08/2029", "invoice_quantity": "10", "paid_quantity": "10", "bonus_quantity": "9", "discount_percent": "0.00", "billing_rate": "136.90", "ptr": "152.11", "net_amount": "4928.40"},
+            {"source_page": 1, "row_number": 5, "material_code": "30043912", "item_name": "MACPRED 125", "batch_number": "MFDF03", "expiry_date": "08/2028", "invoice_quantity": "25", "paid_quantity": "25", "bonus_quantity": "28", "discount_percent": "0.00", "billing_rate": "273.80", "ptr": "304.22", "net_amount": "1236.48"},
+            {"source_page": 1, "row_number": 6, "material_code": "30042019", "item_name": "MACTAX 1 GM", "batch_number": "18264953A", "expiry_date": "10/2028", "invoice_quantity": "50", "paid_quantity": "50", "bonus_quantity": "16", "discount_percent": "0.00", "billing_rate": "29.44", "ptr": "32.71", "net_amount": "1372.07"},
+            {"source_page": 1, "row_number": 7, "material_code": "30042019", "item_name": "ZONAMAX ES", "batch_number": "18264580A", "expiry_date": "09/2028", "invoice_quantity": "20", "paid_quantity": "20", "bonus_quantity": "67", "discount_percent": "0.00", "billing_rate": "207.89", "ptr": "230.99", "net_amount": "13395.72"},
+        ],
+    })
+    assert reconcile_table(sideways, lines) is True
+    assert all(it.bonus_quantity is None for it in sideways.items)
+    assert [it.discount_percent for it in sideways.items] == ["80", "54", "54", "9", "28", "16", "67"]
+    assert [it.net_amount for it in sideways.items] == [
+        "2053.08", "1326.87", "1233.03", "1245.79", "4928.40", "1236.48", "1372.07"
+    ]
+    assert [it.material_code for it in sideways.items] == [
+        "FG000258", "FG000256", "FG000257", "FG011152", "FG016287", "FG013657", "FG000284"
+    ]
+    assert sideways.header.taxable_total == "13395.72"
+    assert sideways.header.cgst_total == "334.89"
+    assert sideways.header.sgst_total == "334.89"
+    assert sideways.header.igst_total is None
+    assert sideways.header.invoice_total is None
+
+
+def test_orientation_reports_timeout_clearly(monkeypatch):
+    import subprocess
+    from PIL import Image
+    from backend import orientation
+
+    monkeypatch.setattr(orientation.shutil, "which", lambda *_: "tesseract")
+    calls = {"n": 0}
+
+    def fake_score(img, binary):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise subprocess.TimeoutExpired("tesseract", 30)
+        return (5, 0)
+
+    monkeypatch.setattr(orientation, "_score", fake_score)
+    angle, note = orientation.reading_rotation(Image.new("RGB", (899, 1599)))
+    assert angle == 0
+    assert "timed out" in (note or "").lower()
+
+
+def test_cell_rows_extracts_code_prefixed_name_and_tp_ptr_without_mfgr_or_pack():
+    from backend.ocr.base import OcrLine, OcrPageResult
+    from backend.ocr.table_extractor import extract_table_rows_from_ocr, reconcile_trade_prices
+    from backend.schemas import ExtractedMedicineRow
+
+    ocr = OcrPageResult(
+        engine="paddleocr-js",
+        page_number=1,
+        width=1599,
+        height=899,
+        orig_width=1599,
+        orig_height=899,
+        full_text="",
+        lines=[
+            OcrLine(text="DESCRIPTION", bbox=[259, 374, 341, 390], orig_bbox=[259, 374, 341, 390], confidence=0.99),
+            OcrLine(text="MFGR", bbox=[381, 374, 420, 388], orig_bbox=[381, 374, 420, 388], confidence=0.99),
+            OcrLine(text="PACK", bbox=[431, 365, 471, 382], orig_bbox=[431, 365, 471, 382], confidence=0.99),
+            OcrLine(text="BATCH", bbox=[504, 363, 552, 381], orig_bbox=[504, 363, 552, 381], confidence=0.99),
+            OcrLine(text="EXPIRY", bbox=[592, 363, 640, 380], orig_bbox=[592, 363, 640, 380], confidence=0.99),
+            OcrLine(text="T.P.", bbox=[783, 373, 813, 388], orig_bbox=[783, 373, 813, 388], confidence=0.99),
+            # Row 1
+            OcrLine(text="FG000258 30042019 ACCUZON PLUS 1.5 GM", bbox=[101, 410, 367, 431], orig_bbox=[101, 410, 367, 431], confidence=0.98),
+            OcrLine(text="PRBP", bbox=[377, 411, 415, 428], orig_bbox=[377, 411, 415, 428], confidence=0.97),
+            OcrLine(text="VIAL", bbox=[433, 411, 469, 427], orig_bbox=[433, 411, 469, 427], confidence=0.98),
+            OcrLine(text="CSDP26115", bbox=[492, 410, 560, 426], orig_bbox=[492, 410, 560, 426], confidence=0.99),
+            OcrLine(text="08/2028", bbox=[591, 409, 643, 426], orig_bbox=[591, 409, 643, 426], confidence=0.99),
+            OcrLine(text="190.10", bbox=[782, 405, 822, 421], orig_bbox=[782, 405, 822, 421], confidence=0.99),
+            # Row 2
+            OcrLine(text="FG000257 30042019 ACCUZON PLUS 750", bbox=[98, 495, 348, 516], orig_bbox=[98, 495, 348, 516], confidence=0.98),
+            OcrLine(text="MPL", bbox=[379, 495, 412, 512], orig_bbox=[379, 495, 412, 512], confidence=0.99),
+            OcrLine(text="VIAL", bbox=[433, 495, 469, 511], orig_bbox=[433, 495, 469, 511], confidence=0.99),
+            OcrLine(text="18263921B", bbox=[494, 493, 562, 509], orig_bbox=[494, 493, 562, 509], confidence=0.99),
+            OcrLine(text="07/2028", bbox=[591, 492, 643, 509], orig_bbox=[591, 492, 643, 509], confidence=0.99),
+            OcrLine(text="99.28", bbox=[783, 489, 819, 507], orig_bbox=[783, 489, 819, 507], confidence=0.99),
+        ],
+    )
+    rows = extract_table_rows_from_ocr(ocr)
+    assert len(rows) == 2
+    assert [r.item_name_raw for r in rows] == ["ACCUZON PLUS 1.5 GM", "ACCUZON PLUS 750"]
+    assert [r.item_code_raw for r in rows] == ["FG000258", "FG000257"]
+    assert [r.hsn_code_raw for r in rows] == ["30042019", "30042019"]
+    assert [r.ptr_raw for r in rows] == ["190.10", "99.28"]
+
+    items = [
+        ExtractedMedicineRow(source_page=1, row_number=1, item_name="ACCUZON PLUS 1.5 GM", batch_number="CSDP26115", billing_rate="171.09", ptr=None),
+        ExtractedMedicineRow(source_page=1, row_number=2, item_name="ACCUZON PLUS 750", batch_number="18263921B", billing_rate="89.35", ptr=None),
+    ]
+    assert reconcile_trade_prices(items, ocr) is True
+    assert [it.ptr for it in items] == ["190.10", "99.28"]
+
+
+def test_csv_export_strips_tax_percent_and_derives_footer_line_taxes_and_serials():
+    from backend import csv_engine, db
+
+    items = _macleods_clean_items()
+    for it in items:
+        it["cgst_rate"] = "2.50%"
+        it["sgst_rate"] = "2.50%"
+        it["igst_rate"] = "0.00%"
+    headers = ["Item Serial no", "Item_Code", "CGST_Rate", "CGST_Amt", "IGST_Rate", "SGST_Rate", "SGST_Amt", "Net Amount"]
+    tpl = {
+        "headers": headers,
+        "sample_row": [],
+        "mapping": {h: db.DEFAULT_COLUMN_MAP[h.lower()] for h in headers},
+    }
+    header = {"taxable_total": "13395.72", "cgst_total": "334.89", "sgst_total": "334.89"}
+    _, rows = csv_engine.build_rows_for_template(template=tpl, header=header, items=items)
+    assert [r[0] for r in rows] == ["1", "2", "3", "4", "5", "6", "7"]
+    assert all(r[2] == "2.50" and r[4] == "0.00" and r[5] == "2.50" for r in rows)
+    assert [r[3] for r in rows] == ["51.33", "33.17", "30.83", "31.14", "123.21", "30.91", "34.30"]
+    assert [r[6] for r in rows] == ["51.33", "33.17", "30.83", "31.14", "123.21", "30.91", "34.30"]
+    # Printed row tax amounts must never be overwritten.
+    items[0]["cgst_amount"] = "51.00"
+    _, rows_printed = csv_engine.build_rows_for_template(template=tpl, header=header, items=items)
+    assert [r[3] for r in rows_printed] == ["51.00", "", "", "", "", "", ""]
+
+
+def test_duplicate_history_warning_uses_review_severity():
+    _, issues, _ = validate_group(
+        group={"is_non_invoice": False, "grouping_confidence": 0.99},
+        header={"supplier_name": "MACLEODS", "supplier_gstin": "27AAACM4100C1Z9", "invoice_number": "261402128415", "invoice_date": "30/12/2026", "buyer_name": "B"},
+        pages=[{"id": "p1", "role": "invoice_page", "page_order": 1, "printed_page_number": 1, "printed_total_pages": 1}],
+        batches=[{"batch_index": 0, "status": "succeeded", "page_numbers": [1]}],
+        items=_macleods_clean_items(),
+        existing_invoice_match="grp_old",
+    )
+    dup = next(i for i in issues if i["code"] == "DUPLICATE_INVOICE_IN_HISTORY")
+    assert dup["severity"] == "review"
+
+
+def test_cell_rows_aligns_skewed_zuventus_names_vertically_not_by_leftmost_x():
+    from backend.ocr.base import OcrLine, OcrPageResult
+    from backend.ocr.table_extractor import extract_table_rows_from_ocr
+
+    ocr = OcrPageResult(
+        engine="paddleocr-js", page_number=1, width=1600, height=1200,
+        orig_width=1600, orig_height=1200, full_text="",
+        lines=[
+            OcrLine(text="Description of Goods", bbox=[159, 399, 340, 419], orig_bbox=[159, 399, 340, 419], confidence=0.99),
+            OcrLine(text="Batch Number", bbox=[404, 401, 490, 425], orig_bbox=[404, 401, 490, 425], confidence=0.99),
+            OcrLine(text="Expiry", bbox=[504, 407, 560, 425], orig_bbox=[504, 407, 560, 425], confidence=0.99),
+            # Row 1 (skew: description sits 7.5px above expiry)
+            OcrLine(text="AUGPEN LB 625 TABLETS 1X10 T", bbox=[91, 480, 320, 504], orig_bbox=[91, 480, 320, 504], confidence=0.99),
+            OcrLine(text="Z05AF26138", bbox=[405, 489, 485, 508], orig_bbox=[405, 489, 485, 508], confidence=0.99),
+            OcrLine(text="10.2028", bbox=[499, 489, 558, 510], orig_bbox=[499, 489, 558, 510], confidence=0.99),
+            # Row 2 (slightly further left x0=89 — must NOT be stolen by Row 1)
+            OcrLine(text="BEVON DROPS 1X15 ML", bbox=[89, 503, 290, 527], orig_bbox=[89, 503, 290, 527], confidence=0.99),
+            OcrLine(text="Z06BE26033", bbox=[405, 512, 485, 531], orig_bbox=[405, 512, 485, 531], confidence=0.99),
+            OcrLine(text="03.2028", bbox=[497, 512, 558, 533], orig_bbox=[497, 512, 558, 533], confidence=0.99),
+        ],
+    )
+    rows = extract_table_rows_from_ocr(ocr)
+    assert [r.item_name_raw for r in rows] == ["AUGPEN LB 625 TABLETS 1X10 T", "BEVON DROPS 1X15 ML"]
+    assert [r.batch_number_raw for r in rows] == ["Z05AF26138", "Z06BE26033"]
+
+
+def test_save_batch_backfills_blank_net_amount_from_verified_taxable_value(tmp_path: Path, monkeypatch):
+    from backend import pipeline
+    from backend.schemas import MedicineBatchResponse
+
+    db_path = tmp_path / "zuventus_net.db"
+    monkeypatch.setenv("MEDIFLOW_DB_PATH", str(db_path))
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    config.ensure_data_dirs()
+    db.init_db()
+    now = db.utc_now()
+    with db.get_conn(write=True) as conn:
+        conn.execute("INSERT INTO scan_sessions (id, created_by, status, created_at, updated_at) VALUES ('ses_z', 'op', 'processing', ?, ?)", (now, now))
+        conn.execute("INSERT INTO uploaded_photos (id, session_id, original_filename, content_type, file_size, sha256, width, height, original_path, enhanced_path, upload_order, doc_type, created_at) VALUES ('pht_z', 'ses_z', 'z.jpg', 'image/jpeg', 10, 'abc', 100, 100, '/tmp/z.jpg', '/tmp/z.jpg', 1, 'invoice_header', ?)", (now,))
+        conn.execute("INSERT INTO invoice_groups (id, session_id, label, status, is_non_invoice, created_at, updated_at) VALUES ('grp_z', 'ses_z', 'Zuventus', 'processing', 0, ?, ?)", (now, now))
+        conn.execute("INSERT INTO invoice_headers (group_id, supplier_name, invoice_number, updated_at) VALUES ('grp_z', 'ZUVENTUS', 'ZIPU019140', ?)", (now,))
+        conn.execute("INSERT INTO extraction_batches (id, group_id, batch_index, photo_ids_json, page_numbers_json, status) VALUES ('bat_z', 'grp_z', 0, '[\"pht_z\"]', '[1]', 'running')")
+        parsed = MedicineBatchResponse.model_validate({
+            "header": {"taxable_total": "1206.09", "cgst_total": "30.15", "sgst_total": "30.15", "invoice_total": "1266.39"},
+            "items": [{
+                "source_page": 1, "row_number": 1, "item_name": "AUGPEN HS SUSPENSION 1X30 ML",
+                "billing_rate": "44.67", "paid_quantity": "30", "discount_amount": "134.01",
+                "taxable_value": "1206.09", "cgst_amount": "30.15", "sgst_amount": "30.15", "net_amount": None,
+            }],
+        })
+        pipeline._save_batch(
+            conn,
+            {"id": "bat_z", "group_id": "grp_z", "pages": [(1, {"id": "pht_z", "identity_json": "{}"})]},
+            parsed,
+            {"provider": "gemini", "model": "test", "prompt_tokens": 0, "completion_tokens": 0, "raw_json": {}},
+        )
+    grp = db.get_group_detail("grp_z")
+    assert grp["items"][0]["net_amount"] == "1206.09"
 

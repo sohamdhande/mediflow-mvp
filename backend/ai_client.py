@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -132,9 +133,11 @@ def _generation_options(cfg: dict[str, Any], max_tokens: int) -> dict[str, Any]:
         return {"max_tokens": max_tokens, "extra_body": {"thinking": {"type": "disabled"}}}
     if cfg.get("provider") == "gemini":
         opts: dict[str, Any] = {"response_format": {"type": "json_object"}, "max_tokens": max_tokens}
-        # Disable thinking tokens on Gemini Flash models for fast, deterministic table OCR.
+        # Default to "medium" thinking on Flash for accuracy; override via GEMINI_REASONING_EFFORT ("none"|"low"|"medium"|"high"|"default").
         if "flash" in str(cfg.get("model", "")).lower():
-            opts["reasoning_effort"] = "none"
+            effort = os.getenv("GEMINI_REASONING_EFFORT", "medium").strip().lower()
+            if effort and effort != "default":
+                opts["reasoning_effort"] = effort
         return opts
     options = {"response_format": {"type": "json_object"}, "max_completion_tokens": max_tokens}
     if cfg.get("provider") == "groq" and cfg["model"] == "qwen/qwen3.8-27b":

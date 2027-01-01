@@ -209,7 +209,7 @@ def test_case_a_akumentis_missing_page_and_six_items(client):
     assert grp["header"]["invoice_number"] == "26-273I/PUN28236"
     assert len(grp["items"]) == 6
     assert grp["missing_pages"] == [2]
-    assert grp["status"] == "error"
+    assert grp["status"] == "review"
     assert any(i["code"] == "MISSING_PAGES" for i in grp["issues"])
     # Approval and export must be blocked while missing page error is unresolved.
     assert client.post(f"/api/groups/{grp['id']}/approve", json={}).status_code == 409
@@ -419,7 +419,7 @@ def test_case_e_missing_middle_page_blocks_export(client):
     session = pipeline.extract_session(session_id, ai_client=ai, ai_cfg=FAKE_CFG)
     grp = session["groups"][0]
     assert grp["missing_pages"] == [2]
-    assert grp["status"] == "error"
+    assert grp["status"] == "review"
     assert client.post(f"/api/groups/{grp['id']}/export").status_code == 409
 
 

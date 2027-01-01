@@ -241,6 +241,15 @@ def auto_map_headers(headers: list[str], sample_row: list[str] | None = None) ->
 def _seed_default_template(conn: sqlite3.Connection) -> None:
     existing = conn.execute("SELECT COUNT(*) AS c FROM csv_templates").fetchone()["c"]
     if existing > 0:
+        row = conn.execute("SELECT mapping_json FROM csv_templates WHERE id = 'tpl_mankind_default'").fetchone()
+        if row:
+            mapping = json_loads(row["mapping_json"], {})
+            if mapping.get("Item Serial no") in (None, "", "blank"):
+                mapping["Item Serial no"] = "item.row_number"
+                conn.execute(
+                    "UPDATE csv_templates SET mapping_json = ?, updated_at = ? WHERE id = 'tpl_mankind_default'",
+                    (json_dumps(mapping), utc_now()),
+                )
         return
     sample_path = config.TEMPLATES_DIR / "mankind_medivision_template.csv"
     if not sample_path.is_file():

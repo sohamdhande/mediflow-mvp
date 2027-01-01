@@ -1309,12 +1309,35 @@ def _save_batch(conn: Any, job: dict[str, Any], parsed: MedicineBatchResponse, m
             conn.execute("UPDATE invoice_groups SET supplier_id=?, template_id=COALESCE(?, template_id) WHERE id=?",
                          (supplier["id"], supplier.get("default_template_id"), group_id))
 
+    from decimal import Decimal
+    taxable_total_dec = to_decimal(updates.get("taxable_total") or current_header.get("taxable_total"))
+    tv_list = [to_decimal(it.taxable_value) for it in parsed.items]
+    taxable_sum_matches = (
+        taxable_total_dec is not None
+        and bool(tv_list)
+        and all(v is not None and v > 0 for v in tv_list)
+        and abs(sum((v for v in tv_list if v is not None), Decimal("0")) - taxable_total_dec) <= Decimal("0.05")
+    )
+
     for idx, item in enumerate(parsed.items, start=1):
         if item.source_page not in page_to_photo_id and len(active_pairs) > 1:
             raise AIExtractionError("Missing or invalid row source page. Retry extraction.")
         src_page = item.source_page if item.source_page in page_to_photo_id else default_page
         src_photo_id = page_to_photo_id.get(src_page, active_pairs[0][1]["id"])
         item_data = item.model_dump()
+        # Invoices like Zuventus print Taxable Value + CGST + SGST with no separate Net column.
+        # Copy mathematically verified taxable_value into net_amount when Gemini omits it.
+        if not (item_data.get("net_amount") or "").strip() and item_data.get("taxable_value"):
+            tv = to_decimal(item_data["taxable_value"])
+            rate = to_decimal(item_data.get("billing_rate") or item_data.get("purchase_rate"))
+            qty = to_decimal(item_data.get("paid_quantity") or item_data.get("invoice_quantity"))
+            disc = to_decimal(item_data.get("discount_amount")) or Decimal("0")
+            math_ok = (
+                tv is not None and tv > 0 and rate is not None and qty is not None
+                and abs(rate * qty - disc - tv) <= Decimal("0.05")
+            )
+            if math_ok or taxable_sum_matches:
+                item_data["net_amount"] = item_data["taxable_value"]
         item_id = db.new_id("itm")
         cols = [
             "id", "group_id", "batch_id", "source_photo_id", "source_page", "row_number", "item_order",
