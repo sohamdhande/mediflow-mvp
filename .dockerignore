@@ -3,6 +3,9 @@
 !package.json
 !package-lock.json
 !vite.config.js
+!tests/
+tests/**
+!tests/ocr_worker.test.mjs
 !scripts/
 !scripts/**
 !backend/

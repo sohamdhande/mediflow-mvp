@@ -175,8 +175,8 @@ def static_ocr_dist(filepath: str, _user: dict[str, str] = Depends(require_user)
     }.get(suffix)
     if not media:
         raise HTTPException(status_code=403, detail="Disallowed OCR asset type.")
-    hashed = filepath.startswith("assets/")
-    headers = {"Cache-Control": "private, max-age=604800, immutable" if hashed else "private, no-cache"}
+    hashed = filepath.startswith(("assets/", "paddle-client-"))
+    headers = {"Cache-Control": "private, max-age=604800, immutable" if hashed else "private, no-store"}
     return FileResponse(target, media_type=media, headers=headers)
 
 

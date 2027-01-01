@@ -439,6 +439,8 @@ function renderPhotos() {
 
 // --- On-Device PaddleOCR Module (lazy-loaded) ---
 let paddleMod = null;
+let paddleVersion = null;
+let loadingPaddle = null;
 let ocrInstalling = false;
 let setupController = null;
 
@@ -448,10 +450,28 @@ function formatBytes(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-async function loadPaddleModule() {
-  if (paddleMod) return paddleMod;
-  paddleMod = await import('/static/ocr-dist/paddle-client.js');
-  return paddleMod;
+async function loadPaddleModule({refresh = false} = {}) {
+  if (paddleMod && !refresh) return paddleMod;
+  if (!loadingPaddle) {
+    loadingPaddle = (async () => {
+      // A cached, unversioned client can still point to a previous worker.
+      const {version} = await apiFetch('/static/ocr-dist/runtime.json', {cache:'no-store'}, 15000);
+      if (typeof version !== 'string' || !/^[0-9a-f]{16}$/.test(version)) {
+        throw Error('Invalid OCR runtime version. Rebuild the OCR assets.');
+      }
+      if (paddleMod && paddleVersion === version) return paddleMod;
+      const mod = await import(`/static/ocr-dist/paddle-client-${version}.js`);
+      await paddleMod?.disposeOcrWorker();
+      paddleVersion = version;
+      paddleMod = mod;
+      return mod;
+    })().finally(() => { loadingPaddle = null; });
+  }
+  return loadingPaddle;
+}
+
+function isOcrPolicyError(message) {
+  return /unsafe-eval|content security policy|code generation from strings/i.test(message || '');
 }
 
 function renderOcrStatus(status, errMsg = null) {
@@ -466,8 +486,13 @@ function renderOcrStatus(status, errMsg = null) {
   const errEl = $('ocrEngineError');
   if (!badge) return;
 
-  const displayErr = errMsg || status?.initError || null;
+  const rawError = errMsg || status?.initError || null;
+  const policyBlocked = isOcrPolicyError(rawError);
+  const displayErr = policyBlocked
+    ? `Browser policy blocked OCR runtime ${paddleVersion || 'unknown'}. Retry to check for an update, or skip device OCR for this scan.`
+    : rawError;
   errEl.hidden = !displayErr;
+  if (retryInitBtn) retryInitBtn.textContent = policyBlocked ? 'Check for update and retry' : 'Retry initialization';
   if (displayErr) errEl.textContent = displayErr;
 
   if (!status) {
@@ -588,7 +613,7 @@ async function setupOcr(action) {
   }
   onProgress({phase, percent:0});
   try {
-    const mod = await loadPaddleModule();
+    const mod = await loadPaddleModule({refresh:action === 'retry'});
     signal.throwIfAborted();
     if (action === 'install') await mod.installOcrEngine({onProgress, signal});
     if (action === 'retry') await mod.ensureWorkerInitialized({onProgress, signal});
@@ -603,7 +628,7 @@ async function setupOcr(action) {
     const status = await paddleMod?.getOcrEngineStatus().catch(() => null);
     const message = signal.aborted ? 'Setup cancelled.' : `${labels[phase]} failed. ${err.message}`;
     renderOcrStatus(status, message);
-    toast(message, 6000);
+    toast(isOcrPolicyError(message) ? 'Models are saved. You can skip device OCR for this scan.' : message, 6000);
   } finally {
     wrap.hidden = true;
     setupController = null;
@@ -684,7 +709,9 @@ async function uploadSession(autoProcess) {
         renderOcrStatus(await mod.getOcrEngineStatus());
       }
     } catch (err) {
-      report = `Device OCR unavailable. ${err.message} `;
+      report = isOcrPolicyError(err.message)
+        ? 'Browser policy blocked local OCR. '
+        : `Device OCR unavailable. ${err.message} `;
       await refreshOcrStatus();
     }
     setBusy(true, 'Uploading photos…');

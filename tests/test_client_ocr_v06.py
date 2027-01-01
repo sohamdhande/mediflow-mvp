@@ -232,6 +232,24 @@ def test_csp_and_ocr_dist_static_routes(tmp_path, monkeypatch):
     assert "https://paddle-model-ecology.bj.bcebos.com" in csp
     assert "connect-src *" not in csp
 
+    # Follow the entry the phone actually imports, not the legacy fixed path.
+    import hashlib
+    runtime = client.get("/static/ocr-dist/runtime.json")
+    assert runtime.status_code == 200
+    assert "no-store" in runtime.headers["cache-control"]
+    version = runtime.json()["version"]
+    entry = client.get(f"/static/ocr-dist/paddle-client-{version}.js")
+    assert entry.status_code == 200
+    assert hashlib.sha256(entry.content).hexdigest()[:16] == version
+    assert entry.content == r.content
+    assert "no-store" in r.headers["cache-control"]
+    worker_url = "/static/ocr-dist/assets/" + runtime.json()["worker"]
+    assert worker_url in entry.text
+    worker_response = client.get(worker_url)
+    assert worker_response.status_code == 200
+    assert worker_response.headers["content-security-policy"] == csp
+    assert "immutable" in worker_response.headers["cache-control"]
+
     # Confirm the built worker bundle contains ZERO eval() / new Function() calls.
     import re
     for js_file in (Path(app_mod.FRONTEND) / "ocr-dist").rglob("*.js"):

@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 const { onnx } = createRequire(import.meta.url)('../node_modules/onnxruntime-web/lib/onnxjs/ort-schema/protobuf/onnx.js');
@@ -41,7 +42,11 @@ function archive(det) {
 
 test('built worker initializes, predicts and disposes without document or string compilation', {timeout:20000}, async () => {
   const root = new URL('../frontend/ocr-dist/', import.meta.url);
-  const name = fs.readdirSync(new URL('assets/',root)).find(n=>n.startsWith('paddle-worker-'));
+  const {version,worker:name} = JSON.parse(fs.readFileSync(new URL('runtime.json',root),'utf8'));
+  const entry = fs.readFileSync(new URL(`paddle-client-${version}.js`,root),'utf8');
+  assert.equal(createHash('sha256').update(entry).digest('hex').slice(0,16),version);
+  assert.match(name,/^paddle-worker-[\w-]+\.js$/);
+  assert.ok(entry.includes('/static/ocr-dist/assets/'+name));
   const events = {}, responses = [];
   const scope = {
     URL, Blob, Request, Response, TextEncoder, TextDecoder, performance, crypto, atob, btoa,

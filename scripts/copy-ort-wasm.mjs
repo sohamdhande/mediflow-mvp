@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -16,3 +17,15 @@ for (const file of required) {
   fs.copyFileSync(src, dest);
   console.log(`copied ort asset: ${file} (${(fs.statSync(dest).size / 1024 / 1024).toFixed(2)} MB)`);
 }
+
+// Keep the original entry for older tabs. New pages always resolve a fresh
+// manifest, then import a URL bound to this build and its exact worker URL.
+const dist = path.dirname(outDir);
+const entry = fs.readFileSync(path.join(dist, 'paddle-client.js'));
+const worker = entry.toString().match(/\/static\/ocr-dist\/assets\/(paddle-worker-[\w-]+\.js)/)?.[1];
+if (!worker || !fs.existsSync(path.join(dist, 'assets', worker))) {
+  throw Error('OCR entry does not refer to an emitted worker.');
+}
+const version = createHash('sha256').update(entry).digest('hex').slice(0, 16);
+fs.writeFileSync(path.join(dist, `paddle-client-${version}.js`), entry);
+fs.writeFileSync(path.join(dist, 'runtime.json'), JSON.stringify({version, worker}));

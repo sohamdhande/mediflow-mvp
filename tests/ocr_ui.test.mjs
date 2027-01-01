@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-function ui() {
+function ui(modules = {}) {
   const html = fs.readFileSync('frontend/index.html','utf8');
   const elements = {};
   for (const [,id] of html.matchAll(/\bid="([^"]+)"/g)) {
@@ -18,7 +18,18 @@ function ui() {
     window:{addEventListener(){}, setTimeout(){}, clearTimeout(){}}, console, AbortController, URL,
     setTimeout:cb=>queueMicrotask(cb),
   });
-  const run = source => vm.runInContext(source,context);
+  const run = source => vm.runInContext(source,context,{
+    async importModuleDynamically(url) {
+      const exports = modules[url];
+      assert.ok(exports, 'Unexpected module URL ' + url);
+      const mod = new vm.SyntheticModule(Object.keys(exports), function () {
+        for (const [key,value] of Object.entries(exports)) this.setExport(key,value);
+      }, {context});
+      await mod.link(()=>{});
+      await mod.evaluate();
+      return mod;
+    },
+  });
   run(fs.readFileSync('frontend/app.js','utf8'));
   run('wireEvents()');
   return {run,elements};
@@ -94,4 +105,36 @@ test('a saved scan is followed to completion without resubmitting photos', async
   assert.equal(run("calls.filter(url=>url.includes('/process?')).length"),1);
   assert.equal(run('state.processing'),null);
   assert.match(elements.scanReport.textContent,/Processing complete/);
+});
+
+test('policy failure retries the current build while leaving the stored models intact', async () => {
+  let disposed = 0;
+  const versions = ['0000000000000001', '0000000000000002'];
+  const {run,elements} = ui({
+    ['/static/ocr-dist/paddle-client-'+versions[0]+'.js']: {
+      async installOcrEngine({onProgress}) {
+        onProgress({phase:'initializing',percent:100});
+        throw Error("Worker rejection: Evaluating a string as JavaScript violates the Content Security Policy");
+      },
+      async getOcrEngineStatus(){return {installed:true,state:'init_failed'};},
+      async disposeOcrWorker(){disposed++;},
+    },
+    ['/static/ocr-dist/paddle-client-'+versions[1]+'.js']: {
+      async ensureWorkerInitialized(){return true;},
+      async getOcrEngineStatus(){return {installed:true,state:'ready'};},
+    },
+  });
+  run(`let versions=${JSON.stringify(versions)};
+    apiFetch=async (url,options)=>{
+      if (url !== '/static/ocr-dist/runtime.json' || options.cache !== 'no-store') throw Error('stale manifest');
+      return {version:versions.shift()};
+    };`);
+  await elements.ocrDownloadBtn.handlers.click();
+  assert.match(elements.ocrEngineError.textContent,/blocked OCR runtime 0000000000000001/);
+  assert.match(elements.ocrRetryInitBtn.textContent,/update/);
+  await elements.ocrRetryInitBtn.handlers.click();
+  assert.equal(disposed,1);
+  assert.equal(elements.ocrEngineBadge.textContent,'OCR ready');
+  assert.equal(elements.ocrEngineError.hidden,true);
+  assert.equal(run('paddleVersion'),versions[1]);
 });

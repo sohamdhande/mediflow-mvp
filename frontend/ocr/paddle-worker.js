@@ -46,15 +46,21 @@ function reportStage(id, stage, detail) {
   self.postMessage({ id, stage, detail });
 }
 
+// Keep the worker asset and failing line available without logging invoice data.
+function reportFailure(kind, reason) {
+  const location = String(reason?.stack || '').match(/[\w.-]+\.m?js:\d+:\d+/)?.[0];
+  const detail = reason?.message || String(reason || 'Unknown worker error');
+  const source = location || self.location.pathname.split('/').pop();
+  console.error(`OCR ${kind} in ${source} (${reason?.name || 'Error'})`);
+  self.postMessage({id:null, ok:false, error:`Worker ${kind} in ${source}: ${detail}`});
+}
+
 self.addEventListener('error', (event) => {
-  const msg = event?.error?.message || event?.message || 'Unhandled OCR worker error.';
-  self.postMessage({ id: null, ok: false, error: `Worker error: ${msg}` });
+  reportFailure('error', event.error || event.message);
 });
 
 self.addEventListener('unhandledrejection', (event) => {
-  const reason = event?.reason;
-  const msg = reason?.message || String(reason || 'Unhandled OCR worker rejection.');
-  self.postMessage({ id: null, ok: false, error: `Worker rejection: ${msg}` });
+  reportFailure('rejection', event.reason);
 });
 
 self.addEventListener('message', async (event) => {

@@ -3,7 +3,9 @@ WORKDIR /build
 COPY package.json package-lock.json vite.config.js ./
 COPY scripts ./scripts
 COPY frontend/ocr ./frontend/ocr
-RUN npm ci --no-audit --no-fund && npm run build:ocr
+COPY tests/ocr_worker.test.mjs ./tests/ocr_worker.test.mjs
+RUN npm ci --no-audit --no-fund && npm run build:ocr \
+    && node --experimental-vm-modules --test tests/ocr_worker.test.mjs
 
 FROM python:3.12-slim
 WORKDIR /app
