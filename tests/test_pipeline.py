@@ -817,11 +817,16 @@ def test_restart_marks_unfinished_work_retryable():
 
 def test_backup_contains_committed_wal_entries(client, tmp_path):
     import sqlite3
-    with db.get_conn() as conn:
-        conn.execute("INSERT INTO scan_sessions(id, created_by, created_at, updated_at) VALUES ('recent','t','a','a')")
-        conn.commit()
-        res = client.get("/api/backup/db")
-        assert res.status_code == 200
+    from backend import app as app_mod, auth as auth_mod
+    app_mod.app.dependency_overrides[auth_mod.require_user] = lambda: {"username": "admin", "name": "Admin", "role": "admin"}
+    try:
+        with db.get_conn() as conn:
+            conn.execute("INSERT INTO scan_sessions(id, created_by, created_at, updated_at) VALUES ('recent','t','a','a')")
+            conn.commit()
+            res = client.get("/api/backup/db")
+            assert res.status_code == 200
+    finally:
+        app_mod.app.dependency_overrides.pop(auth_mod.require_user, None)
     path = tmp_path / "backup.db"
     path.write_bytes(res.content)
     with sqlite3.connect(path) as snapshot:

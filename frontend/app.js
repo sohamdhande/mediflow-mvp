@@ -426,19 +426,22 @@ function renderOcrStatus(status, errMsg = null) {
   const desc = $('ocrEngineDesc');
   const meta = $('ocrEngineMeta');
   const dlBtn = $('ocrDownloadBtn');
+  const retryInitBtn = $('ocrRetryInitBtn');
   const chkBtn = $('ocrCheckUpdateBtn');
   const reBtn = $('ocrReinstallBtn');
   const delBtn = $('ocrDeleteBtn');
   const errEl = $('ocrEngineError');
   if (!badge) return;
 
-  errEl.hidden = !errMsg;
-  if (errMsg) errEl.textContent = errMsg;
+  const displayErr = errMsg || status?.initError || null;
+  errEl.hidden = !displayErr;
+  if (displayErr) errEl.textContent = displayErr;
 
   if (!status) {
-    badge.className = 'ocr-badge';
+    badge.className = 'ocr-badge err';
     badge.textContent = 'Unavailable';
     dlBtn.hidden = true;
+    if (retryInitBtn) retryInitBtn.hidden = true;
     chkBtn.hidden = true;
     reBtn.hidden = true;
     delBtn.hidden = true;
@@ -448,32 +451,91 @@ function renderOcrStatus(status, errMsg = null) {
 
   const totalMb = formatBytes(status.manifest?.totalBytes || 12718080);
   if (status.installed) {
-    badge.className = 'ocr-badge ready';
-    badge.textContent = status.workerReady ? 'Ready (local)' : 'Installed';
-    desc.textContent = status.updateAvailable
-      ? 'A newer OCR model version is available. Click Reinstall to update.'
-      : 'PaddleOCR runs locally in your browser. Models stay on this device across updates.';
+    const isReady = status.state === 'ready' || Boolean(status.workerReady);
+    const initFailed = status.state === 'init_failed' || Boolean(displayErr);
+    if (isReady) {
+      badge.className = 'ocr-badge ready';
+      badge.textContent = 'OCR ready';
+      desc.textContent = status.updateAvailable
+        ? 'A newer OCR model version is available. Click Reinstall to update.'
+        : 'PaddleOCR is initialized and running locally in your browser Web Worker.';
+    } else if (initFailed) {
+      badge.className = 'ocr-badge err';
+      badge.textContent = 'Initialization failed';
+      desc.textContent = 'Models are still safely stored on this device. Retry initialization without re-downloading.';
+    } else {
+      badge.className = 'ocr-badge warn';
+      badge.textContent = 'Models installed';
+      desc.textContent = 'Models are stored on this device. Tap Retry initialization (or scan a bill) to start the OCR worker.';
+    }
     meta.hidden = false;
     $('ocrMetaVersion').textContent = status.installedManifest?.modelVersion || status.manifest?.modelVersion || '—';
     $('ocrMetaLang').textContent = status.installedManifest?.language || 'en';
     $('ocrMetaStorage').textContent = formatBytes(status.storedBytes);
-    $('ocrMetaLastInit').textContent = status.lastInitAt ? new Date(status.lastInitAt).toLocaleString() : 'On first scan';
+    $('ocrMetaLastInit').textContent = status.lastInitAt ? new Date(status.lastInitAt).toLocaleString() : 'Not initialized yet';
     dlBtn.hidden = true;
+    if (retryInitBtn) retryInitBtn.hidden = isReady;
     chkBtn.hidden = false;
     reBtn.hidden = false;
     delBtn.hidden = false;
   } else {
     badge.className = status.corrupted ? 'ocr-badge err' : 'ocr-badge warn';
-    badge.textContent = status.corrupted ? 'Repair needed' : 'Not installed';
+    badge.textContent = status.corrupted ? 'Repair needed' : 'Not downloaded';
     desc.textContent = status.reason
       ? `${status.reason} Download (${totalMb}) to store locally on this device.`
       : `Optional download (${totalMb}) stored on this device. Runs OCR locally without server PaddleOCR.`;
     meta.hidden = true;
     dlBtn.hidden = false;
-    dlBtn.textContent = errMsg ? `Retry download (${totalMb})` : `Download OCR engine (${totalMb})`;
+    dlBtn.textContent = displayErr ? `Retry download (${totalMb})` : `Download OCR engine (${totalMb})`;
+    if (retryInitBtn) retryInitBtn.hidden = true;
     chkBtn.hidden = true;
     reBtn.hidden = true;
     delBtn.hidden = !status.corrupted;
+  }
+}
+
+async function handleRetryInitOcr() {
+  if (ocrInstalling) return;
+  ocrInstalling = true;
+  const retryInitBtn = $('ocrRetryInitBtn');
+  const badge = $('ocrEngineBadge');
+  const wrap = $('ocrProgressWrap');
+  const fill = $('ocrProgressFill');
+  const text = $('ocrProgressText');
+  if (retryInitBtn) retryInitBtn.disabled = true;
+  $('ocrEngineError').hidden = true;
+  wrap.hidden = false;
+  fill.style.width = '100%';
+  try {
+    const mod = await loadPaddleModule();
+    badge.className = 'ocr-badge warn';
+    badge.textContent = 'Verifying models';
+    text.textContent = 'Verifying SHA-256 of stored models…';
+    await mod.ensureWorkerInitialized({
+      onProgress: (p) => {
+        if (p.phase === 'verifying') {
+          badge.className = 'ocr-badge warn';
+          badge.textContent = 'Verifying models';
+          text.textContent = 'Verifying SHA-256 of stored models…';
+        } else if (p.phase === 'initializing') {
+          badge.className = 'ocr-badge warn';
+          badge.textContent = 'Initializing OCR';
+          text.textContent = 'Initializing WebAssembly OCR engine…';
+        }
+      },
+    });
+    wrap.hidden = true;
+    renderOcrStatus(await mod.getOcrEngineStatus());
+    toast('PaddleOCR initialized and ready for local scanning.', 4000);
+  } catch (err) {
+    wrap.hidden = true;
+    let status = null;
+    try { status = await (await loadPaddleModule()).getOcrEngineStatus(); } catch {}
+    renderOcrStatus(status, err.message || 'Initialization failed.');
+    toast(`OCR initialization failed: ${err.message}`, 6000);
+  } finally {
+    if (retryInitBtn) retryInitBtn.disabled = false;
+    ocrInstalling = false;
   }
 }
 
@@ -506,14 +568,19 @@ async function handleInstallOcr() {
     const status = await mod.installOcrEngine({
       onProgress: (p) => {
         const pct = Math.max(0, Math.min(100, Number(p.percent || 0)));
+        const badge = $('ocrEngineBadge');
         fill.style.width = `${pct}%`;
         if (p.phase === 'downloading') {
+          if (badge) { badge.className = 'ocr-badge warn'; badge.textContent = 'Downloading'; }
           text.textContent = `Downloading ${p.assetName || 'model'} — ${formatBytes(p.loadedBytes)} / ${formatBytes(p.totalBytes)} (${pct}%)`;
         } else if (p.phase === 'verifying') {
+          if (badge) { badge.className = 'ocr-badge warn'; badge.textContent = 'Verifying models'; }
           text.textContent = `Verifying SHA-256 for ${p.assetName || 'model'}… (${pct}%)`;
         } else if (p.phase === 'initializing') {
+          if (badge) { badge.className = 'ocr-badge warn'; badge.textContent = 'Initializing OCR'; }
           text.textContent = 'Initializing WebAssembly OCR engine…';
         } else if (p.phase === 'installed') {
+          if (badge) { badge.className = 'ocr-badge warn'; badge.textContent = 'Models installed'; }
           text.textContent = 'Download complete (100%)';
         }
       },
@@ -1123,6 +1190,7 @@ function wireEvents() {
   $('extractBtn').addEventListener('click', () => uploadSession(true));
   $('uploadOnlyBtn').addEventListener('click', () => uploadSession(false));
   $('ocrDownloadBtn')?.addEventListener('click', handleInstallOcr);
+  $('ocrRetryInitBtn')?.addEventListener('click', handleRetryInitOcr);
   $('ocrReinstallBtn')?.addEventListener('click', handleInstallOcr);
   $('ocrDeleteBtn')?.addEventListener('click', handleDeleteOcr);
   $('ocrCheckUpdateBtn')?.addEventListener('click', async () => {

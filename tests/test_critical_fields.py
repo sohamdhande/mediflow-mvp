@@ -255,7 +255,7 @@ def test_evidence_verify_and_correction_preserves_original_candidates(client, mo
                 lines=[OcrLine(text="Invoice No: ZIPU019157/29", bbox=[10, 10, 260, 40], orig_bbox=[10, 10, 260, 40], confidence=0.95)],
             )
 
-    monkeypatch.setattr("backend.ocr_engine.get_ocr_engine", lambda: MockOcr())
+    monkeypatch.setattr("backend.ocr.get_ocr_adapter", lambda: MockOcr())
 
     res = client.post(f"/api/groups/{gid}/evidence/verify")
     assert res.status_code == 200, res.text
@@ -291,3 +291,4 @@ def test_null_ocr_engine_does_not_crash():
     eng = NullOcrEngine()
     assert not eng.available()
     assert eng.recognize_image("nonexistent.jpg").full_text == ""
+

@@ -328,6 +328,8 @@ def delete_session(session_id: str, request: Request, _user: dict[str, str] = De
     with db.get_conn(write=True) as conn:
         exports = conn.execute("""SELECT file_path FROM generated_exports e JOIN invoice_groups g ON g.id=e.group_id
                                   WHERE g.session_id=?""", (session_id,)).fetchall()
+        crops = conn.execute("""SELECT crop_path FROM critical_field_evidence e JOIN invoice_groups g ON g.id=e.group_id
+                                WHERE g.session_id=? AND e.crop_path IS NOT NULL""", (session_id,)).fetchall()
         photos = conn.execute(
             "SELECT original_path, enhanced_path FROM uploaded_photos WHERE session_id = ?",
             (session_id,),
@@ -335,8 +337,10 @@ def delete_session(session_id: str, request: Request, _user: dict[str, str] = De
         res = conn.execute("DELETE FROM scan_sessions WHERE id = ?", (session_id,))
         if res.rowcount == 0:
             raise HTTPException(status_code=404, detail="Scan session not found.")
-    for p in [*photos, *exports]:
+    for p in [*photos, *exports, *crops]:
         for key in p.keys():
+            if not p[key]:
+                continue
             try:
                 Path(p[key]).unlink(missing_ok=True)
             except OSError:
@@ -1278,76 +1282,23 @@ async def verify_group_evidence_route(
     _user: dict[str, str] = Depends(require_user),
 ) -> dict[str, Any]:
     verify_same_origin(request)
-    from backend import critical_fields, ocr_engine
-
     group = db.get_group_detail(group_id)
     if not group:
         raise HTTPException(404, "Invoice group not found.")
-    pages = group.get("pages") or []
-    if not pages:
+    if not (group.get("pages") or []):
         raise HTTPException(400, "Invoice group has no pages.")
 
-    def _run_verify() -> list[dict[str, Any]]:
-        engine = ocr_engine.get_ocr_engine()
-        primary = pages[0]
-        photo_path = primary.get("enhanced_path") or primary.get("original_path")
-        ocr_result, reconciled = critical_fields.verify_critical_fields_for_photo(
-            photo_path=photo_path,
-            ocr_engine=engine,
-            vision_header=group.get("header") or {},
-            photo_id=primary["id"],
-            page_number=int(primary.get("page_order") or 1),
-        )
-        now = db.utc_now()
-        with db.get_conn(write=True) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO ocr_cache (photo_id, engine, result_json, created_at) VALUES (?, ?, ?, ?)",
-                (primary["id"], engine.name, db.json_dumps(ocr_result.to_dict()), now),
-            )
-            for field_name, rec in reconciled.items():
-                existing = conn.execute(
-                    "SELECT id, corrected_value, corrected_by, corrected_at, confirmed, confirmed_by, confirmed_at FROM critical_field_evidence WHERE group_id = ? AND field_name = ? AND item_id IS NULL",
-                    (group_id, field_name),
-                ).fetchone()
-                ev_id = existing["id"] if existing else db.new_id("cfe")
-                crop_path_str: str | None = None
-                if rec.get("source_bbox") and photo_path:
-                    try:
-                        crop_path_str = str(critical_fields.save_field_crop(photo_path, rec["source_bbox"], ev_id))
-                    except Exception:
-                        crop_path_str = None
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO critical_field_evidence
-                    (id, group_id, item_id, field_name, raw_value, normalized_value, ocr_value, vision_value,
-                     corrected_value, corrected_by, corrected_at, confidence, status, ambiguity_reason,
-                     source_page, source_photo_id, source_bbox_json, crop_path, confirmed, confirmed_by, confirmed_at, updated_at)
-                    VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        ev_id, group_id, field_name,
-                        rec["raw_value"], rec["normalized_value"], rec["ocr_value"], rec["vision_value"],
-                        existing["corrected_value"] if existing else None,
-                        existing["corrected_by"] if existing else None,
-                        existing["corrected_at"] if existing else None,
-                        rec["confidence"], rec["status"], rec["ambiguity_reason"],
-                        rec["source_page"], rec["source_photo_id"],
-                        db.json_dumps(rec["source_bbox"]) if rec.get("source_bbox") else None,
-                        crop_path_str,
-                        existing["confirmed"] if existing else 0,
-                        existing["confirmed_by"] if existing else None,
-                        existing["confirmed_at"] if existing else None,
-                        now,
-                    ),
-                )
+    def _run_verify() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        summary = pipeline.run_ocr_stage_for_group(group_id)
+        with db.get_conn() as conn:
             rows = conn.execute(
                 "SELECT * FROM critical_field_evidence WHERE group_id = ? AND item_id IS NULL ORDER BY field_name ASC",
                 (group_id,),
             ).fetchall()
-        return [_serialize_evidence(r) for r in rows]
+        return summary, [_serialize_evidence(r) for r in rows]
 
-    evidence = await run_in_threadpool(_run_verify)
-    return {"evidence": evidence}
+    summary, evidence = await run_in_threadpool(_run_verify)
+    return {"evidence": evidence, "ocr_summary": summary}
 
 
 @app.post("/api/groups/{group_id}/evidence/{field_name}/confirm")
@@ -1445,6 +1396,8 @@ def serve_crop_route(crop_id: str, _user: dict[str, str] = Depends(require_user)
 
 @app.get("/api/backup/db")
 def backup_database_route(_user: dict[str, str] = Depends(require_user)) -> FileResponse:
+    if _user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required for database backups.")
     db_path = db.get_db_path()
     if not db_path.is_file():
         raise HTTPException(status_code=404, detail="Database file not initialized yet.")

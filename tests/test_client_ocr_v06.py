@@ -227,9 +227,16 @@ def test_csp_and_ocr_dist_static_routes(tmp_path, monkeypatch):
 
     csp = r.headers.get("content-security-policy", "")
     assert "'wasm-unsafe-eval'" in csp
+    assert "'unsafe-eval'" not in csp
     assert "worker-src 'self' blob:" in csp
     assert "https://paddle-model-ecology.bj.bcebos.com" in csp
     assert "connect-src *" not in csp
+
+    # Confirm the built worker bundle contains ZERO eval() / new Function() calls.
+    import re
+    for js_file in (Path(app_mod.FRONTEND) / "ocr-dist").rglob("*.js"):
+        src = js_file.read_text(encoding="utf-8")
+        assert not re.search(r"(?:new\s+Function|\beval)\s*\(", src), f"Found dynamic eval in {js_file}"
 
     r_wasm = client.get("/static/ocr-dist/ort/ort-wasm-simd-threaded.wasm")
     assert r_wasm.status_code == 200
@@ -237,3 +244,102 @@ def test_csp_and_ocr_dist_static_routes(tmp_path, monkeypatch):
 
     r_trav = client.get("/static/ocr-dist/..%2F..%2F.env")
     assert r_trav.status_code in (400, 404)
+
+
+def test_backup_requires_admin_role(tmp_path, monkeypatch):
+    _setup_test_env(tmp_path, monkeypatch)
+    client = TestClient(app_mod.app)
+
+    _login(client, "op1", "OpPass1!")
+    r_op = client.get("/api/backup/db")
+    assert r_op.status_code == 403
+
+    client.post("/api/auth/logout", headers={"Origin": "http://testserver"})
+    _login(client, "admin", "AdminPass1!")
+    r_admin = client.get("/api/backup/db")
+    assert r_admin.status_code == 200
+    assert r_admin.content.startswith(b"SQLite format 3")
+
+
+def test_verify_evidence_reuses_client_ocr_and_preserves_corrections(tmp_path, monkeypatch):
+    _setup_test_env(tmp_path, monkeypatch)
+    img_bytes = _make_jpeg_bytes(size=(800, 1200))
+    sha = hashlib.sha256(img_bytes).hexdigest()
+
+    ses_id, _ = pipeline.create_session_with_photos(
+        files=[("inv.jpg", "image/jpeg", img_bytes)],
+        created_by="op1",
+    )
+    client = TestClient(app_mod.app)
+    _login(client, "op1", "OpPass1!")
+    # Submit client OCR at half resolution (400x600) for an 800x1200 image.
+    payload = _sample_ocr_payload(sha, invoice_line="Invoice No.: ZIPU019157/29")
+    assert client.post(
+        f"/api/sessions/{ses_id}/ocr-results",
+        json=payload,
+        headers={"Origin": "http://testserver"},
+    ).status_code == 200
+
+    with db.get_conn(write=True) as conn:
+        photo_id = conn.execute("SELECT id FROM uploaded_photos WHERE session_id=?", (ses_id,)).fetchone()["id"]
+        gid = db.new_id("grp")
+        now = db.utc_now()
+        conn.execute(
+            "INSERT INTO invoice_groups (id, session_id, label, status, grouping_confidence, grouping_reason, is_non_invoice, missing_pages_json, created_at, updated_at) VALUES (?, ?, 'Zuventus', 'review', 1.0, 'test', 0, '[]', ?, ?)",
+            (gid, ses_id, now, now),
+        )
+        conn.execute(
+            "INSERT INTO invoice_headers (group_id, invoice_number, confidence_json, source_pages_json, updated_at) VALUES (?, 'ZIPU01915729', '{}', '[]', ?)",
+            (gid, now),
+        )
+        conn.execute(
+            "INSERT INTO invoice_pages (id, group_id, photo_id, page_order, role) VALUES (?, ?, ?, 1, 'invoice_page')",
+            (db.new_id("ipg"), gid, photo_id),
+        )
+        # Operator already manually corrected and confirmed invoice_number.
+        conn.execute(
+            """
+            INSERT INTO critical_field_evidence
+            (id, group_id, item_id, field_name, raw_value, corrected_value, corrected_by, corrected_at, status, confirmed, confirmed_by, confirmed_at, updated_at)
+            VALUES ('cfe_test', ?, NULL, 'invoice_number', 'ZIPU019157/29-MAN', 'ZIPU019157/29-MAN', 'op1', ?, 'verified', 1, 'op1', ?, ?)
+            """,
+            (gid, now, now, now),
+        )
+
+    r_verify = client.post(f"/api/groups/{gid}/evidence/verify", headers={"Origin": "http://testserver"})
+    assert r_verify.status_code == 200, r_verify.text
+    body = r_verify.json()
+    assert body["ocr_summary"]["engine"] == "paddleocr-js"
+    assert body["ocr_summary"]["bypassed_server_ocr"] == 1
+    inv_ev = next(e for e in body["evidence"] if e["field_name"] == "invoice_number")
+    # Operator correction & confirmed status MUST survive re-verification.
+    assert inv_ev["raw_value"] == "ZIPU019157/29-MAN"
+    assert inv_ev["confirmed"] is True
+    # Bbox must be scaled up to actual stored image width/height (2x from 400x600 -> 800x1200).
+    assert inv_ev["source_bbox"] == [40, 60, 640, 110]
+
+
+def test_delete_session_removes_crop_files(tmp_path, monkeypatch):
+    _setup_test_env(tmp_path, monkeypatch)
+    img_bytes = _make_jpeg_bytes()
+    ses_id, _ = pipeline.create_session_with_photos(files=[("inv.jpg", "image/jpeg", img_bytes)], created_by="admin")
+    crop_file = tmp_path / "photos" / "crops" / "test_crop.jpg"
+    crop_file.parent.mkdir(parents=True, exist_ok=True)
+    crop_file.write_bytes(b"crop")
+
+    with db.get_conn(write=True) as conn:
+        gid = db.new_id("grp")
+        now = db.utc_now()
+        conn.execute(
+            "INSERT INTO invoice_groups (id, session_id, label, status, grouping_confidence, grouping_reason, is_non_invoice, missing_pages_json, created_at, updated_at) VALUES (?, ?, 'G', 'review', 1.0, 't', 0, '[]', ?, ?)",
+            (gid, ses_id, now, now),
+        )
+        conn.execute(
+            "INSERT INTO critical_field_evidence (id, group_id, field_name, crop_path, status, updated_at) VALUES ('cfe_del', ?, 'invoice_number', ?, 'review', ?)",
+            (gid, str(crop_file), now),
+        )
+
+    client = TestClient(app_mod.app)
+    _login(client, "admin", "AdminPass1!")
+    assert client.delete(f"/api/sessions/{ses_id}", headers={"Origin": "http://testserver"}).status_code == 200
+    assert not crop_file.exists()

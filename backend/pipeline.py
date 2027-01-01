@@ -820,6 +820,20 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
             if field_name in all_reconciled and all_reconciled[field_name][0].get("ocr_value"):
                 continue
             loc = located.get(field_name)
+            scaled_bbox = None
+            if loc and loc.get("bbox"):
+                from backend.ocr.base import scale_bbox as _scale_bbox
+                raw_bbox = loc["bbox"]
+                if photo_path and Path(photo_path).is_file() and ocr_result.width > 0 and ocr_result.height > 0:
+                    try:
+                        from PIL import Image as _PILImage
+                        with _PILImage.open(photo_path) as _im:
+                            tw, th = _im.size
+                        scaled_bbox = _scale_bbox(raw_bbox, (ocr_result.width, ocr_result.height), (tw, th))
+                    except Exception:
+                        scaled_bbox = raw_bbox
+                else:
+                    scaled_bbox = raw_bbox
             rec = critical_fields.reconcile_field_candidates(
                 field_name=field_name,
                 ocr_value=loc["value"] if loc else None,
@@ -827,12 +841,14 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
                 ocr_confidence=loc["confidence"] if loc else None,
                 source_page=pnum,
                 source_photo_id=photo_id,
-                source_bbox=loc["bbox"] if loc else None,
+                source_bbox=scaled_bbox,
             )
             if field_name not in all_reconciled or rec.get("ocr_value"):
                 all_reconciled[field_name] = (rec, photo_path or "")
 
     # Reconcile OCR table rows against Vision AI medicine_items (read-only flags, never silently insert/duplicate).
+    from difflib import SequenceMatcher
+
     row_conflicts: list[tuple[str | None, str, str]] = []
     extra_candidates: list[tuple[int, str]] = []
     for orow in all_ocr_rows:
@@ -849,7 +865,8 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
             if o_batch and v_batch and o_batch == v_batch:
                 matched = vit
                 break
-            if o_name and v_name and (o_name[:8] == v_name[:8] or o_name in v_name or v_name in o_name):
+            # Exact full normalized name match or high similarity (never prefix-only, so BISROXA 2.5 != BISROXA 5).
+            if o_name and v_name and (o_name == v_name or SequenceMatcher(None, o_name, v_name).ratio() >= 0.90):
                 matched = vit
                 break
         if matched is None:

@@ -14,6 +14,7 @@ const MAX_INFERENCE_DIM = 1920; // Memory-conscious mobile cap while preserving 
 
 let worker = null;
 let workerReady = false;
+let lastInitError = null;
 let reqSeq = 0;
 const pending = new Map();
 
@@ -79,36 +80,57 @@ async function prepareBitmapForOcr(file) {
 
 export async function getOcrEngineStatus() {
   const status = await getInstalledStatus();
-  return { ...status, workerReady };
+  let state = 'not_downloaded';
+  if (!status.installed) {
+    state = status.corrupted ? 'corrupted' : 'not_downloaded';
+  } else if (workerReady) {
+    state = 'ready';
+  } else if (lastInitError) {
+    state = 'init_failed';
+  } else {
+    state = 'models_installed';
+  }
+  return { ...status, workerReady, state, initError: lastInitError };
 }
 
 export async function installOcrEngine({ onProgress, signal } = {}) {
+  lastInitError = null;
   await downloadAndInstallModels({ onProgress, signal });
   onProgress?.({ phase: 'initializing', percent: 100 });
-  await ensureWorkerInitialized();
+  await ensureWorkerInitialized({ onProgress });
   return getOcrEngineStatus();
 }
 
-export async function ensureWorkerInitialized() {
+export async function ensureWorkerInitialized({ onProgress } = {}) {
   if (workerReady && worker) return true;
-  const { detBytes, recBytes } = await loadModelBlobs();
-  const detCopy = detBytes.slice(0);
-  const recCopy = recBytes.slice(0);
-  await callWorker(
-    'init',
-    {
-      detBytes: detCopy,
-      recBytes: recCopy,
-      detModelName: MODEL_ASSETS[0].name,
-      recModelName: MODEL_ASSETS[1].name,
-      wasmPaths: ORT_WASM_PATHS,
-      numThreads: 1, // Conservative mobile-safe WASM thread count (no COOP/COEP required)
-    },
-    [detCopy, recCopy]
-  );
-  workerReady = true;
-  await recordLastInit();
-  return true;
+  lastInitError = null;
+  try {
+    onProgress?.({ phase: 'verifying', percent: 100 });
+    const { detBytes, recBytes } = await loadModelBlobs();
+    onProgress?.({ phase: 'initializing', percent: 100 });
+    const detCopy = detBytes.slice(0);
+    const recCopy = recBytes.slice(0);
+    await callWorker(
+      'init',
+      {
+        detBytes: detCopy,
+        recBytes: recCopy,
+        detModelName: MODEL_ASSETS[0].name,
+        recModelName: MODEL_ASSETS[1].name,
+        wasmPaths: ORT_WASM_PATHS,
+        numThreads: 1, // Conservative mobile-safe WASM thread count (no COOP/COEP required)
+      },
+      [detCopy, recCopy]
+    );
+    workerReady = true;
+    lastInitError = null;
+    await recordLastInit();
+    return true;
+  } catch (err) {
+    workerReady = false;
+    lastInitError = err?.message || String(err);
+    throw err;
+  }
 }
 
 export async function runLocalOcrOnQueue(files, { onPageProgress, signal } = {}) {
@@ -127,38 +149,43 @@ export async function runLocalOcrOnQueue(files, { onPageProgress, signal } = {})
     const uploadOrder = i + 1;
     onPageProgress?.({ current: uploadOrder, total: files.length, filename: file.name || `page-${uploadOrder}.jpg` });
 
-    const arrayBuf = await file.arrayBuffer();
-    const imageSha256 = await sha256Hex(arrayBuf);
-    const prepared = await prepareBitmapForOcr(new Blob([arrayBuf], { type: file.type || 'image/jpeg' }));
+    // Isolate per-page failures so one bad page falls back to server OCR without discarding other pages.
+    try {
+      const arrayBuf = await file.arrayBuffer();
+      const imageSha256 = await sha256Hex(arrayBuf);
+      const prepared = await prepareBitmapForOcr(new Blob([arrayBuf], { type: file.type || 'image/jpeg' }));
 
-    const rawResult = await callWorker(
-      'predict',
-      {
-        imageBitmap: prepared.bitmap,
-        params: {
-          textDetLimitSideLen: 960,
-          textDetMaxSideLimit: 1920,
+      const rawResult = await callWorker(
+        'predict',
+        {
+          imageBitmap: prepared.bitmap,
+          params: {
+            textDetLimitSideLen: 960,
+            textDetMaxSideLimit: 1920,
+          },
         },
-      },
-      [prepared.bitmap]
-    );
+        [prepared.bitmap]
+      );
 
-    results.push(
-      normalizePaddleResult({
-        rawResult,
-        uploadOrder,
-        imageSha256,
-        origWidth: prepared.origWidth,
-        origHeight: prepared.origHeight,
-        procWidth: prepared.procWidth,
-        procHeight: prepared.procHeight,
-        modelVersion: MODEL_MANIFEST.modelVersion,
-        detModelName: MODEL_ASSETS[0].name,
-        recModelName: MODEL_ASSETS[1].name,
-      })
-    );
+      results.push(
+        normalizePaddleResult({
+          rawResult,
+          uploadOrder,
+          imageSha256,
+          origWidth: prepared.origWidth,
+          origHeight: prepared.origHeight,
+          procWidth: prepared.procWidth,
+          procHeight: prepared.procHeight,
+          modelVersion: MODEL_MANIFEST.modelVersion,
+          detModelName: MODEL_ASSETS[0].name,
+          recModelName: MODEL_ASSETS[1].name,
+        })
+      );
+    } catch (pageErr) {
+      console.warn(`Local OCR skipped page ${uploadOrder}:`, pageErr?.message || pageErr);
+    }
   }
-  return results;
+  return results.length > 0 ? results : null;
 }
 
 export async function disposeOcrWorker() {
