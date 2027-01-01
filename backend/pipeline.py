@@ -899,7 +899,7 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
         all_ocr_rows.extend(ocr_rows)
         located = critical_fields.find_labeled_field_bboxes(ocr_result)
 
-        for field_name in ("invoice_number", "supplier_gstin", "buyer_gstin", "invoice_date", "order_number", "irn"):
+        for field_name in ("invoice_number", "supplier_gstin", "buyer_gstin", "invoice_date", "order_number"):
             if field_name in all_reconciled and all_reconciled[field_name][0].get("ocr_value"):
                 continue
             loc = located.get(field_name)

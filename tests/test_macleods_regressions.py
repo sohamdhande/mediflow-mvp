@@ -12,13 +12,13 @@ from backend.validation import validate_group
 
 def _macleods_clean_items() -> list[dict]:
     return [
-        {"id": "i1", "item_name": "ACCUZON PLUS 1.5 GM", "hsn_code": "30042019", "material_code": "FG101", "manufacturer_name": "MACLEODS", "batch_number": "CSDP26115", "expiry_date": "DEC-27", "paid_quantity": "10", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "2053.08", "net_amount": "2053.08", "source_page": 1, "row_number": 1},
-        {"id": "i2", "item_name": "ACCUZON PLUS 375", "hsn_code": "30042019", "material_code": "FG102", "manufacturer_name": "MACLEODS", "batch_number": "18260234A", "expiry_date": "DEC-27", "paid_quantity": "10", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "1326.87", "net_amount": "1326.87", "source_page": 1, "row_number": 2},
-        {"id": "i3", "item_name": "ACCUZON PLUS 750", "hsn_code": "30042019", "material_code": "FG103", "manufacturer_name": "MACLEODS", "batch_number": "18263921B", "expiry_date": "JUL-28", "paid_quantity": "10", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "1233.03", "net_amount": "1233.03", "source_page": 1, "row_number": 3},
-        {"id": "i4", "item_name": "BIONECT", "hsn_code": "30049099", "material_code": "FG104", "manufacturer_name": "MACLEODS", "batch_number": "18264203A", "expiry_date": "AUG-29", "paid_quantity": "10", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "1245.79", "net_amount": "1245.79", "source_page": 1, "row_number": 4},
-        {"id": "i5", "item_name": "MACPRED 125", "hsn_code": "30043200", "material_code": "FG105", "manufacturer_name": "MACLEODS", "batch_number": "MFDF03", "expiry_date": "DEC-27", "paid_quantity": "10", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "4928.40", "net_amount": "4928.40", "source_page": 1, "row_number": 5},
-        {"id": "i6", "item_name": "MACTAX 1 GM", "hsn_code": "30042019", "material_code": "FG106", "manufacturer_name": "MACLEODS", "batch_number": "18264953A", "expiry_date": "DEC-27", "paid_quantity": "10", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "1236.48", "net_amount": "1236.48", "source_page": 1, "row_number": 6},
-        {"id": "i7", "item_name": "ZONAMAX ES", "hsn_code": "30042019", "material_code": "FG107", "manufacturer_name": "MACLEODS", "batch_number": "18264580A", "expiry_date": "DEC-27", "paid_quantity": "10", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "1372.07", "net_amount": "1372.07", "source_page": 1, "row_number": 7},
+        {"id": "i1", "item_name": "ACCUZON PLUS 1.5 GM", "hsn_code": "30042019", "material_code": "FG000258", "manufacturer_name": "PRBP", "batch_number": "CSDP26115", "expiry_date": "08/2028", "paid_quantity": "60", "mrp": "249.50", "ptr": "190.10", "billing_rate": "171.09", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "2053.08", "net_amount": "2053.08", "source_page": 1, "row_number": 1},
+        {"id": "i2", "item_name": "ACCUZON PLUS 375", "hsn_code": "30042019", "material_code": "FG000256", "manufacturer_name": "MPL", "batch_number": "18260234A", "expiry_date": "12/2027", "paid_quantity": "50", "mrp": "84.13", "ptr": "64.10", "billing_rate": "57.69", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "1326.87", "net_amount": "1326.87", "source_page": 1, "row_number": 2},
+        {"id": "i3", "item_name": "ACCUZON PLUS 750", "hsn_code": "30042019", "material_code": "FG000257", "manufacturer_name": "MPL", "batch_number": "18263921B", "expiry_date": "07/2028", "paid_quantity": "30", "mrp": "130.31", "ptr": "99.28", "billing_rate": "89.35", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "1233.03", "net_amount": "1233.03", "source_page": 1, "row_number": 3},
+        {"id": "i4", "item_name": "BIONECT", "hsn_code": "30049099", "material_code": "FG011152", "manufacturer_name": "MPL", "batch_number": "18264203A", "expiry_date": "08/2029", "paid_quantity": "10", "mrp": "199.65", "ptr": "152.11", "billing_rate": "136.90", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "1245.79", "net_amount": "1245.79", "source_page": 1, "row_number": 4},
+        {"id": "i5", "item_name": "MACPRED 125", "hsn_code": "30043912", "material_code": "FG016287", "manufacturer_name": "SRHPL", "batch_number": "MFDF03", "expiry_date": "08/2028", "paid_quantity": "25", "mrp": "399.28", "ptr": "304.22", "billing_rate": "273.80", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "4928.40", "net_amount": "4928.40", "source_page": 1, "row_number": 5},
+        {"id": "i6", "item_name": "MACTAX 1 GM", "hsn_code": "30042019", "material_code": "FG013657", "manufacturer_name": "MPL", "batch_number": "18264953A", "expiry_date": "10/2028", "paid_quantity": "50", "mrp": "42.93", "ptr": "32.71", "billing_rate": "29.44", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "1236.48", "net_amount": "1236.48", "source_page": 1, "row_number": 6},
+        {"id": "i7", "item_name": "ZONAMAX ES", "hsn_code": "30042019", "material_code": "FG000284", "manufacturer_name": "MPL", "batch_number": "18264580A", "expiry_date": "09/2028", "paid_quantity": "20", "mrp": "303.18", "ptr": "230.99", "billing_rate": "207.89", "cgst_rate": "2.5", "sgst_rate": "2.5", "taxable_value": "1372.07", "net_amount": "1372.07", "source_page": 1, "row_number": 7},
     ]
 
 
@@ -294,6 +294,8 @@ def test_price_ratio_outlier_catches_digit_error_without_hardcoding():
     assert len(outliers) == 1
     assert outliers[0]["item_id"] == "1"
     assert "199.10" in outliers[0]["message"]
+    assert items[0]["row_status"] == "review"
+    assert items[1]["row_status"] == "verified"
 
 
 def test_ir_no_extracts_adjacent_wrapped_hex_line_without_copying_vision():
@@ -315,4 +317,20 @@ def test_ir_no_extracts_adjacent_wrapped_hex_line_without_copying_vision():
     )
     fields = extract_labeled_fields(ocr)
     assert fields["irn"]["value"] == "32edc796824a001fc00f781db777067fe2ef159d2999c58"
+
+
+def test_missing_ptr_marks_row_for_review_instead_of_verified():
+    items = _macleods_clean_items()
+    for it in items:
+        it["ptr"] = None
+    status, issues, _ = validate_group(
+        group={"is_non_invoice": False, "grouping_confidence": 0.99},
+        header={"supplier_name": "MACLEODS PHARMACEUTICALS LTD", "supplier_gstin": "27AAACM4100C1Z9", "invoice_number": "261402128415", "invoice_date": "30/12/2026", "buyer_name": "SARASWATI MEDICAL"},
+        pages=[{"id": "p1", "role": "invoice_page", "page_order": 1, "printed_page_number": 1, "printed_total_pages": 1}],
+        batches=[{"batch_index": 0, "status": "succeeded", "page_numbers": [1]}],
+        items=items,
+    )
+    assert status == "review"
+    assert sum(1 for i in issues if i["code"] == "MISSING_PTR") == 7
+    assert all(it["row_status"] == "review" for it in items)
 

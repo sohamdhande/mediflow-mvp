@@ -348,6 +348,17 @@ def validate_group(
                     message=f"{label}: quantity is missing.",
                 )
             )
+        if not (str(item.get("ptr") or "").strip()) and (str(item.get("mrp") or "").strip() or str(item.get("billing_rate") or "").strip()):
+            item_issues.append(
+                _issue(
+                    code="MISSING_PTR",
+                    severity="review",
+                    category="financial",
+                    item_id=item["id"],
+                    field="ptr",
+                    message=f"{label}: PTR (Price T.P.) is missing. Verify against the printed invoice before approving.",
+                )
+            )
 
         item_issues.extend(_invalid_numbers(item, ROW_AMOUNTS, label, item["id"]))
         batch = (item.get("batch_number") or "").strip()
@@ -546,6 +557,7 @@ def validate_group(
             if consistent_count >= max(3, len(ratios) - 1):
                 for it, r, sp, tp in ratios:
                     if abs(r - median_r) > Decimal("0.02"):
+                        it["row_status"] = "review"
                         issues.append(_issue(
                             code="PRICE_RATIO_OUTLIER", severity="review", category="financial",
                             item_id=it["id"], field="ptr",

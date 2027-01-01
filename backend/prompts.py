@@ -95,6 +95,11 @@ Strict extraction rules:
     On multi-page bills (e.g. "Page 1 of 3") where no final payable total is printed on this page, set invoice_total to null.
 22. NEVER put an HSN code in material_code (use the printed product/FG code if present, else null).
     NEVER put a batch number in manufacturer_name.
+23. Map price columns explicitly — NEVER omit printed prices:
+    - "MRP" / "MRP INCL" -> mrp
+    - "PTR" / "PRICE T.P." / "T.P." / "Trade Price" -> ptr
+    - "PRICE S.P." / "S.P." / "Billing Rate" -> billing_rate
+    - "PTS" -> pts (leave null when no PTS column is printed; do NOT copy ptr into pts).
 
 Return compact JSON only. Always include header, items, source_page and row_number.
 Omit unavailable optional fields instead of repeating nulls. Use arrays for warnings.
