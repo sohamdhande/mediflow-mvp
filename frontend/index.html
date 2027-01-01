@@ -35,98 +35,73 @@
     <main class="main-area">
       <header class="topbar">
         <button class="mobile-menu" id="mobileMenu" aria-label="Open navigation">☰</button>
-        <div class="breadcrumb">Purchase operations <span>/</span> <strong id="crumbCurrent">New scan</strong></div>
+        <div class="breadcrumb"><span class="bc-prefix">Purchase operations / </span><strong id="crumbCurrent">Scan</strong></div>
         <div class="topbar-right">
-          <button class="button button-secondary button-sm" id="installPwaBtn" type="button" hidden>↓ Install app</button>
+          <button class="button button-secondary button-sm" id="installPwaBtn" type="button" hidden>↓ Install</button>
           <button class="theme-toggle" data-theme-toggle type="button" aria-label="Toggle theme" title="Toggle theme"><span class="theme-ico">☾</span></button>
-          <div class="connection" id="aiStatus"><span class="status-dot"></span><span>Checking AI…</span></div>
+          <div class="connection" id="aiStatus"><span class="status-dot"></span><span>Checking…</span></div>
           <div class="avatar" id="userAvatar" title="Signed-in user">MF</div>
-          <button class="button button-secondary button-sm" id="logoutBtn" type="button">Sign out</button>
+          <button class="button button-secondary button-sm desktop-logout" id="logoutBtn" type="button">Sign out</button>
         </div>
       </header>
 
       <!-- SCAN & MULTI-INVOICE REVIEW VIEW -->
       <section class="view active" id="view-scan">
-        <div class="page-heading">
+        <div class="page-heading simple-heading">
           <div>
-            <div class="eyebrow">PAGE-AWARE MULTI-INVOICE PIPELINE</div>
-            <h1>Scan purchase bills</h1>
-            <p>Upload one or several invoices together. MediFlow separates suppliers automatically, tracks every page, checks financial math, and exports exact CSV templates.</p>
+            <h1>Scan bills</h1>
+            <p>Add photos, check extracted rows, and export CSV.</p>
           </div>
-          <div class="heading-pill"><span class="pill-dot"></span> Multi-invoice safe</div>
         </div>
 
-        <div class="stepper">
-          <div class="step current" id="step1"><span>1</span><b>Upload pages</b></div>
+        <div class="stepper" hidden>
+          <div class="step current" id="step1"><span>1</span><b>Upload</b></div>
           <div class="step-line"></div>
-          <div class="step" id="step2"><span>2</span><b>Classify & group</b></div>
+          <div class="step" id="step2"><span>2</span><b>Group</b></div>
           <div class="step-line"></div>
-          <div class="step" id="step3"><span>3</span><b>Review & approve</b></div>
+          <div class="step" id="step3"><span>3</span><b>Review</b></div>
           <div class="step-line"></div>
-          <div class="step" id="step4"><span>4</span><b>Export CSV</b></div>
+          <div class="step" id="step4"><span>4</span><b>Export</b></div>
         </div>
 
-        <div class="scan-layout" id="uploadLayout">
+        <div class="scan-layout simple-scan-layout" id="uploadLayout">
           <div class="primary-column">
             <div class="card upload-card">
               <div class="card-title-row">
-                <div><h2>Invoice photographs</h2><p>Upload one multi-page bill or multiple supplier bills at once. Duplicate uploads are flagged automatically.</p></div>
+                <div><h2>Bill photos</h2></div>
                 <div class="upload-header-badges">
                   <button class="camera-status-pill" id="cameraStatusPill" type="button" title="Check camera permission"><span class="cam-dot"></span><span id="cameraStatusText">Camera</span></button>
-                  <span class="counter" id="photoCounter">0 / 40 pages</span>
+                  <span class="counter" id="photoCounter">0 / 40</span>
                 </div>
               </div>
               <div class="upload-zone" id="dropZone">
-                <div class="upload-icon">⌁</div>
-                <h3 id="uploadZoneTitle">Drop invoice images or choose a folder</h3>
-                <p id="uploadZoneDesc">Drag & drop invoice photos directly onto this box, choose multiple files, or pick an entire folder.</p>
+                <div class="upload-icon">＋</div>
+                <h3 id="uploadZoneTitle">Drop images or choose a folder</h3>
+                <p id="uploadZoneDesc">JPG, PNG or WEBP · Bills separated automatically.</p>
                 <div class="upload-actions">
                   <button class="button button-primary pwa-only-primary" id="cameraBtn" type="button"><span>▣</span> Take photo</button>
                   <button class="button button-secondary desktop-primary" id="galleryBtn" type="button">＋ Choose files</button>
-                  <button class="button button-secondary desktop-only-btn" id="folderBtn" type="button">⊞ Choose folder</button>
+                  <button class="button button-secondary desktop-only-btn" id="folderBtn" type="button">⊞ Folder</button>
                 </div>
-                <div class="file-hint">JPG, PNG or WEBP · Up to 12 MB per photo · Automatic EXIF, contrast & invoice separation</div>
                 <input type="file" id="cameraInput" accept="image/*" capture="environment" hidden>
                 <input type="file" id="galleryInput" accept="image/jpeg,image/png,image/webp" multiple hidden>
                 <input type="file" id="folderInput" webkitdirectory multiple accept="image/jpeg,image/png,image/webp" hidden>
               </div>
               <div class="photo-list" id="photoList" aria-live="polite"></div>
               <div class="upload-footer">
-                <span class="muted small">Tip: keep pages flat and legible. Different suppliers will be separated automatically.</span>
+                <button class="text-button" id="uploadOnlyBtn" type="button" disabled>Group only</button>
                 <button class="text-button danger-text" id="clearPhotos" disabled>Clear photos</button>
               </div>
             </div>
 
-            <div class="action-row">
-              <div class="muted small" id="extractHint">Upload at least one photograph to begin.</div>
-              <div class="action-btn-group">
-                <button class="button button-secondary" id="uploadOnlyBtn" type="button" disabled>Group pages only</button>
-                <button class="button button-primary button-large" id="extractBtn" type="button" disabled><span>✦</span> Process & separate invoices <span>→</span></button>
-              </div>
+            <div class="action-row simple-action-row">
+              <button class="button button-primary button-large scan-cta" id="extractBtn" type="button" disabled><span>✦</span> Scan invoices <span>→</span></button>
+              <div class="muted small" id="extractHint" hidden></div>
             </div>
             <div class="notice notice-neutral" id="apiNotice" hidden>
-              <strong>AI service not connected.</strong> Set the API key for the selected provider in the backend <code>.env</code> file, then restart the server.
+              <strong>AI not connected.</strong> Set <code>GEMINI_API_KEY</code> in environment settings.
             </div>
           </div>
-
-          <aside class="right-column">
-            <div class="card side-card">
-              <div class="side-card-icon">✦</div>
-              <h3>Zero cross-invoice mixing</h3>
-              <ul class="check-list">
-                <li>Stage 1: Orientation & contrast enhancement</li>
-                <li>Stage 2: Header, table & footer classification</li>
-                <li>Stage 3: Supplier GSTIN & invoice grouping</li>
-                <li>Stage 4: Page-aware medicine extraction</li>
-                <li>Stage 5: Decimal math & duplicate checks</li>
-                <li>Approval required before CSV export</li>
-              </ul>
-            </div>
-            <div class="card side-card safety-card">
-              <div class="safety-title"><span>✓</span> Never invents or silently deletes</div>
-              <p>Suspected duplicate rows and different batches of the same medicine are both retained with warnings for human verification.</p>
-            </div>
-          </aside>
         </div>
 
         <!-- SESSION GROUPS DASHBOARD -->

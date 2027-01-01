@@ -164,14 +164,14 @@ function applyModeUI() {
   const galBtn = $('galleryBtn');
   const pill = $('cameraStatusPill');
   if (mobileOrPwa) {
-    if (title) title.textContent = 'Capture or choose invoice photos';
-    if (desc) desc.textContent = 'Photograph all pages of one or more bills. MediFlow separates different suppliers automatically.';
+    if (title) title.textContent = 'Add bill photos';
+    if (desc) desc.textContent = 'JPG, PNG or WEBP · Multiple bills split automatically.';
     if (camBtn) { camBtn.classList.add('button-primary'); camBtn.classList.remove('button-secondary'); }
-    if (galBtn) { galBtn.classList.add('button-secondary'); galBtn.classList.remove('button-primary'); galBtn.textContent = '＋ Add from gallery'; }
+    if (galBtn) { galBtn.classList.add('button-secondary'); galBtn.classList.remove('button-primary'); galBtn.textContent = 'Gallery'; }
     if (pill) pill.hidden = false;
   } else {
-    if (title) title.textContent = 'Drop invoice images or choose a folder';
-    if (desc) desc.textContent = 'Drag & drop invoice photos directly onto this box, choose multiple files, or pick an entire folder.';
+    if (title) title.textContent = 'Drop images or choose a folder';
+    if (desc) desc.textContent = 'JPG, PNG or WEBP · Bills split automatically.';
     if (camBtn) { camBtn.classList.remove('button-primary'); camBtn.classList.add('button-secondary'); }
     if (galBtn) { galBtn.classList.remove('button-secondary'); galBtn.classList.add('button-primary'); galBtn.textContent = '＋ Choose files'; }
     if (pill) pill.hidden = true;
@@ -324,7 +324,7 @@ function renderPhotos() {
 function setBusy(busy, label = 'Processing…') {
   $('extractBtn').disabled = busy || state.photos.length === 0;
   $('uploadOnlyBtn').disabled = busy || state.photos.length === 0;
-  $('extractBtn').innerHTML = busy ? `<span class="spinner"></span> ${escapeHtml(label)}` : `<span>✦</span> Process & separate invoices <span>→</span>`;
+  $('extractBtn').innerHTML = busy ? `<span class="spinner"></span> ${escapeHtml(label)}` : `<span>✦</span> Scan invoices <span>→</span>`;
 }
 
 async function uploadSession(autoProcess) {
