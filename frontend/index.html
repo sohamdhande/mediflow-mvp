@@ -181,6 +181,14 @@
                 <div class="card-title-row"><h3>Validation & warnings</h3><span class="muted small">Acknowledge reviewed warnings</span></div>
                 <div id="warningList"></div>
               </div>
+
+              <div class="card evidence-card" id="evidenceCard">
+                <div class="card-title-row">
+                  <div><h3>Critical field verification</h3><p>Compare local OCR vs AI on exact printed separators.</p></div>
+                  <button class="button button-secondary button-sm" id="verifyEvidenceBtn" type="button">Verify with OCR</button>
+                </div>
+                <div id="evidenceList" class="evidence-list"><div class="muted small">Click <strong>Verify with OCR</strong> to cross-check invoice number, GSTINs &amp; dates with cropped image evidence.</div></div>
+              </div>
             </div>
           </div>
 

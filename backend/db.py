@@ -97,6 +97,18 @@ def init_db() -> None:
             photo_id TEXT PRIMARY KEY REFERENCES uploaded_photos(id) ON DELETE CASCADE,
             result_json TEXT NOT NULL
         )""")
+        if "003_v03_critical_fields" not in applied:
+            mig_003 = config.MIGRATIONS_DIR / "003_v03_critical_fields.sql"
+            if mig_003.is_file():
+                conn.executescript(mig_003.read_text(encoding="utf-8"))
+            existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(invoice_headers)").fetchall()}
+            for col_name in ("invoice_number_raw", "invoice_number_normalized", "supplier_gstin_raw", "buyer_gstin_raw"):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE invoice_headers ADD COLUMN {col_name} TEXT")
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                ("003_v03_critical_fields", utc_now()),
+            )
         _seed_default_template(conn)
 
 

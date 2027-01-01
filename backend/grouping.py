@@ -13,7 +13,8 @@ def norm_gstin(value: str | None) -> str:
 def norm_invoice_no(value: str | None) -> str:
     if not value:
         return ""
-    # Preserve significant characters; normalize case and collapse whitespace.
+    # Preserve significant separators ('/', '-') and case-normalized chars so
+    # 'ZIPU019157/29' never silently collapses into 'ZIPU01915729'.
     return re.sub(r"\s+", "", value.upper())
 
 

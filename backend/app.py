@@ -1080,6 +1080,201 @@ def delete_supplier_route(
     return {"status": "deleted"}
 
 
+# --- Critical-Field Evidence & High-Res Crop Endpoints (v0.3) ---
+
+class CorrectEvidenceRequest(BaseModel):
+    raw_value: str = Field(min_length=1)
+
+
+def _serialize_evidence(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["source_bbox"] = db.json_loads(d.pop("source_bbox_json", None), None)
+    d["confirmed"] = bool(d.get("confirmed"))
+    crop_path = d.pop("crop_path", None)
+    d["crop_url"] = f"/api/crops/{d['id']}" if crop_path and Path(crop_path).is_file() else None
+    return d
+
+
+@app.get("/api/groups/{group_id}/evidence")
+def get_group_evidence_route(group_id: str, _user: dict[str, str] = Depends(require_user)) -> dict[str, Any]:
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM critical_field_evidence WHERE group_id = ? AND item_id IS NULL ORDER BY field_name ASC",
+            (group_id,),
+        ).fetchall()
+    return {"evidence": [_serialize_evidence(r) for r in rows]}
+
+
+@app.post("/api/groups/{group_id}/evidence/verify")
+async def verify_group_evidence_route(
+    group_id: str,
+    request: Request,
+    _user: dict[str, str] = Depends(require_user),
+) -> dict[str, Any]:
+    verify_same_origin(request)
+    from backend import critical_fields, ocr_engine
+
+    group = db.get_group_detail(group_id)
+    if not group:
+        raise HTTPException(404, "Invoice group not found.")
+    pages = group.get("pages") or []
+    if not pages:
+        raise HTTPException(400, "Invoice group has no pages.")
+
+    def _run_verify() -> list[dict[str, Any]]:
+        engine = ocr_engine.get_ocr_engine()
+        primary = pages[0]
+        photo_path = primary.get("enhanced_path") or primary.get("original_path")
+        ocr_result, reconciled = critical_fields.verify_critical_fields_for_photo(
+            photo_path=photo_path,
+            ocr_engine=engine,
+            vision_header=group.get("header") or {},
+            photo_id=primary["id"],
+            page_number=int(primary.get("page_order") or 1),
+        )
+        now = db.utc_now()
+        with db.get_conn(write=True) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO ocr_cache (photo_id, engine, result_json, created_at) VALUES (?, ?, ?, ?)",
+                (primary["id"], engine.name, db.json_dumps(ocr_result.to_dict()), now),
+            )
+            for field_name, rec in reconciled.items():
+                existing = conn.execute(
+                    "SELECT id, corrected_value, corrected_by, corrected_at, confirmed, confirmed_by, confirmed_at FROM critical_field_evidence WHERE group_id = ? AND field_name = ? AND item_id IS NULL",
+                    (group_id, field_name),
+                ).fetchone()
+                ev_id = existing["id"] if existing else db.new_id("cfe")
+                crop_path_str: str | None = None
+                if rec.get("source_bbox") and photo_path:
+                    try:
+                        crop_path_str = str(critical_fields.save_field_crop(photo_path, rec["source_bbox"], ev_id))
+                    except Exception:
+                        crop_path_str = None
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO critical_field_evidence
+                    (id, group_id, item_id, field_name, raw_value, normalized_value, ocr_value, vision_value,
+                     corrected_value, corrected_by, corrected_at, confidence, status, ambiguity_reason,
+                     source_page, source_photo_id, source_bbox_json, crop_path, confirmed, confirmed_by, confirmed_at, updated_at)
+                    VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ev_id, group_id, field_name,
+                        rec["raw_value"], rec["normalized_value"], rec["ocr_value"], rec["vision_value"],
+                        existing["corrected_value"] if existing else None,
+                        existing["corrected_by"] if existing else None,
+                        existing["corrected_at"] if existing else None,
+                        rec["confidence"], rec["status"], rec["ambiguity_reason"],
+                        rec["source_page"], rec["source_photo_id"],
+                        db.json_dumps(rec["source_bbox"]) if rec.get("source_bbox") else None,
+                        crop_path_str,
+                        existing["confirmed"] if existing else 0,
+                        existing["confirmed_by"] if existing else None,
+                        existing["confirmed_at"] if existing else None,
+                        now,
+                    ),
+                )
+            rows = conn.execute(
+                "SELECT * FROM critical_field_evidence WHERE group_id = ? AND item_id IS NULL ORDER BY field_name ASC",
+                (group_id,),
+            ).fetchall()
+        return [_serialize_evidence(r) for r in rows]
+
+    evidence = await run_in_threadpool(_run_verify)
+    return {"evidence": evidence}
+
+
+@app.post("/api/groups/{group_id}/evidence/{field_name}/confirm")
+def confirm_evidence_route(
+    group_id: str,
+    field_name: str,
+    request: Request,
+    user: dict[str, str] = Depends(require_user),
+) -> dict[str, Any]:
+    verify_same_origin(request)
+    now = db.utc_now()
+    with db.get_conn(write=True) as conn:
+        res = conn.execute(
+            "UPDATE critical_field_evidence SET confirmed = 1, confirmed_by = ?, confirmed_at = ?, status = 'verified', updated_at = ? WHERE group_id = ? AND field_name = ? AND item_id IS NULL",
+            (user["username"], now, now, group_id, field_name),
+        )
+        if res.rowcount == 0:
+            raise HTTPException(404, "Evidence record not found.")
+        row = conn.execute(
+            "SELECT * FROM critical_field_evidence WHERE group_id = ? AND field_name = ? AND item_id IS NULL",
+            (group_id, field_name),
+        ).fetchone()
+    return _serialize_evidence(row)
+
+
+@app.patch("/api/groups/{group_id}/evidence/{field_name}")
+def correct_evidence_route(
+    group_id: str,
+    field_name: str,
+    payload: CorrectEvidenceRequest,
+    request: Request,
+    user: dict[str, str] = Depends(require_user),
+) -> dict[str, Any]:
+    verify_same_origin(request)
+    from backend.critical_fields import normalize_identifier_for_search
+
+    raw_val = payload.raw_value.strip()
+    norm_val = normalize_identifier_for_search(raw_val)
+    now = db.utc_now()
+    with db.get_conn(write=True) as conn:
+        existing = conn.execute(
+            "SELECT id FROM critical_field_evidence WHERE group_id = ? AND field_name = ? AND item_id IS NULL",
+            (group_id, field_name),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Evidence record not found.")
+        # Preserve original ocr_value & vision_value untouched!
+        conn.execute(
+            """
+            UPDATE critical_field_evidence
+            SET raw_value = ?, normalized_value = ?, corrected_value = ?, corrected_by = ?, corrected_at = ?,
+                confirmed = 1, confirmed_by = ?, confirmed_at = ?, status = 'verified', ambiguity_reason = NULL, updated_at = ?
+            WHERE id = ?
+            """,
+            (raw_val, norm_val, raw_val, user["username"], now, user["username"], now, now, existing["id"]),
+        )
+        if field_name == "invoice_number":
+            conn.execute(
+                "UPDATE invoice_headers SET invoice_number = ?, invoice_number_raw = ?, invoice_number_normalized = ?, updated_at = ? WHERE group_id = ?",
+                (raw_val, raw_val, norm_val, now, group_id),
+            )
+        elif field_name == "supplier_gstin":
+            conn.execute(
+                "UPDATE invoice_headers SET supplier_gstin = ?, supplier_gstin_raw = ?, updated_at = ? WHERE group_id = ?",
+                (raw_val, raw_val, now, group_id),
+            )
+        elif field_name == "buyer_gstin":
+            conn.execute(
+                "UPDATE invoice_headers SET buyer_gstin = ?, buyer_gstin_raw = ?, updated_at = ? WHERE group_id = ?",
+                (raw_val, raw_val, now, group_id),
+            )
+        elif field_name in ("invoice_date", "order_number", "irn"):
+            conn.execute(
+                f"UPDATE invoice_headers SET {field_name} = ?, updated_at = ? WHERE group_id = ?",
+                (raw_val, now, group_id),
+            )
+        pipeline._validate_in_conn(conn, group_id)
+        row = conn.execute("SELECT * FROM critical_field_evidence WHERE id = ?", (existing["id"],)).fetchone()
+    return _serialize_evidence(row)
+
+
+@app.get("/api/crops/{crop_id}")
+def serve_crop_route(crop_id: str, _user: dict[str, str] = Depends(require_user)) -> FileResponse:
+    with db.get_conn() as conn:
+        row = conn.execute("SELECT crop_path FROM critical_field_evidence WHERE id = ?", (crop_id,)).fetchone()
+    if not row or not row["crop_path"]:
+        raise HTTPException(404, "Crop not found.")
+    path = Path(row["crop_path"])
+    if not path.is_file():
+        raise HTTPException(404, "Crop image file is missing.")
+    return FileResponse(path, media_type="image/jpeg")
+
+
 # --- Database Backup ---
 
 @app.get("/api/backup/db")

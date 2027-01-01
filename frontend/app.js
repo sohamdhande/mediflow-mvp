@@ -534,6 +534,39 @@ function renderSelectedGroup() {
   $('approveGroupBtn').disabled = canExport || openIssues.length > 0 || g.is_non_invoice || !g.items?.length ||
     g.status === 'cancelled' || batches.some(b => b.status !== 'succeeded');
   $('approveGroupBtn').textContent = canExport ? '✓ Approved' : '✓ Approve';
+  loadGroupEvidence(g.id);
+}
+
+async function loadGroupEvidence(groupId) {
+  const listEl = $('evidenceList');
+  if (!listEl || !groupId) return;
+  try {
+    const data = await apiFetch(`/api/groups/${groupId}/evidence`);
+    const rows = data.evidence || [];
+    if (!rows.length) {
+      listEl.innerHTML = '<div class="muted small">Click <strong>Verify with OCR</strong> to cross-check invoice number, GSTINs &amp; dates with image crops.</div>';
+      return;
+    }
+    listEl.innerHTML = rows.map((ev) => `
+      <div class="evidence-row ${escapeHtml(ev.status)}">
+        <div class="evidence-top">
+          <strong class="evidence-label">${escapeHtml(ev.field_name.replaceAll('_', ' '))}</strong>
+          <span class="tag ${statusTagClass(ev.status)}">${escapeHtml(ev.status)}</span>
+        </div>
+        <div class="evidence-value">${escapeHtml(ev.raw_value || '—')}</div>
+        <div class="evidence-meta">
+          <span>OCR: <code>${escapeHtml(ev.ocr_value || '—')}</code></span>
+          <span>AI: <code>${escapeHtml(ev.vision_value || '—')}</code></span>
+        </div>
+        ${ev.ambiguity_reason ? `<div class="evidence-warn">${escapeHtml(ev.ambiguity_reason)}</div>` : ''}
+        ${ev.crop_url ? `<div class="evidence-crop"><img src="${escapeHtml(ev.crop_url)}" alt="${escapeHtml(ev.field_name)} crop"></div>` : ''}
+        <div class="evidence-actions">
+          <button class="button button-secondary button-sm" data-edit-evidence="${escapeHtml(ev.field_name)}" data-current-val="${escapeHtml(ev.raw_value || '')}" type="button">Edit</button>
+          ${ev.confirmed ? '<span class="muted small">✓ Confirmed</span>' : `<button class="button button-primary button-sm" data-confirm-evidence="${escapeHtml(ev.field_name)}" type="button">Confirm</button>`}
+        </div>
+      </div>
+    `).join('');
+  } catch {}
 }
 
 function renderPhotoViewer(g) {
@@ -946,6 +979,40 @@ function wireEvents() {
     }
     const btn = e.target.closest('[data-ack-issue]'); if (!btn) return;
     try { await apiFetch(`/api/issues/${btn.dataset.ackIssue}/acknowledge`, {method: 'POST'}); await refreshSessionAndGroup(); toast('Warning confirmed.'); } catch (err) { toast(err.message); }
+  });
+  $('verifyEvidenceBtn')?.addEventListener('click', async () => {
+    const g = getSelectedGroup(); if (!g) return;
+    const btn = $('verifyEvidenceBtn'); btn.disabled = true; btn.textContent = 'Running OCR…';
+    try {
+      await apiFetch(`/api/groups/${g.id}/evidence/verify`, {method: 'POST'});
+      await loadGroupEvidence(g.id);
+      toast('OCR critical-field verification complete.');
+    } catch (err) { toast(err.message); }
+    finally { btn.disabled = false; btn.textContent = 'Verify with OCR'; }
+  });
+  $('evidenceList')?.addEventListener('click', async (e) => {
+    const g = getSelectedGroup(); if (!g) return;
+    const confirmBtn = e.target.closest('[data-confirm-evidence]');
+    if (confirmBtn) {
+      try {
+        await apiFetch(`/api/groups/${g.id}/evidence/${encodeURIComponent(confirmBtn.dataset.confirmEvidence)}/confirm`, {method: 'POST'});
+        await loadGroupEvidence(g.id);
+        toast('Field confirmed.');
+      } catch (err) { toast(err.message); }
+      return;
+    }
+    const editBtn = e.target.closest('[data-edit-evidence]');
+    if (editBtn) {
+      const next = window.prompt(`Exact printed value for ${editBtn.dataset.editEvidence.replaceAll('_', ' ')}:`, editBtn.dataset.currentVal || '');
+      if (next === null || !next.trim()) return;
+      try {
+        await apiFetch(`/api/groups/${g.id}/evidence/${encodeURIComponent(editBtn.dataset.editEvidence)}`, {
+          method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({raw_value: next.trim()}),
+        });
+        await refreshSessionAndGroup(g.id);
+        toast('Exact raw value saved (original OCR & AI candidates preserved).');
+      } catch (err) { toast(err.message); }
+    }
   });
   $('itemRows').addEventListener('click', async (e) => {
     const pbtn = e.target.closest('[data-view-photo]');

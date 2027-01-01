@@ -97,7 +97,15 @@ def _get_field_value(source: str, header: dict[str, Any], item: dict[str, Any], 
     if not source or source == "blank":
         return ""
     if source.startswith("header."):
-        return header.get(source.split(".", 1)[1]) or ""
+        key = source.split(".", 1)[1]
+        # Always export authoritative raw identifier (preserving '/', '-', leading zeros).
+        if key == "invoice_number":
+            return header.get("invoice_number_raw") or header.get("invoice_number") or ""
+        if key == "supplier_gstin":
+            return header.get("supplier_gstin_raw") or header.get("supplier_gstin") or ""
+        if key == "buyer_gstin":
+            return header.get("buyer_gstin_raw") or header.get("buyer_gstin") or ""
+        return header.get(key) or ""
     if source.startswith("item."):
         key = source.split(".", 1)[1]
         val = item.get(key)

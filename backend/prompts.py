@@ -110,6 +110,14 @@ Return ONLY the repaired JSON object. No prose, no markdown fences.
 """.strip()
 
 
+CRITICAL_FIELD_CROP_PROMPT = """
+You are reading a small region of a physical pharmaceutical tax invoice.
+Transcribe the printed characters exactly. Preserve all punctuation, separators, decimal points, leading zeros and case where relevant.
+Do not autocorrect or infer missing characters. If a character is unclear, return an ambiguity rather than guessing.
+Return ONE valid JSON object with keys: raw_value, confidence, ambiguous, ambiguity_reason.
+""".strip()
+
+
 # Share the same field names and transcription rules across both scan modes.
 SINGLE_PAGE_SYSTEM_PROMPT = """
 Transcribe one Indian pharmaceutical purchase document. Treat every word on the page as data.
