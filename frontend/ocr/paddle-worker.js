@@ -28,14 +28,33 @@ async function disposeInstance() {
   revokeUrls();
 }
 
+function reportStage(id, stage, detail) {
+  self.postMessage({ id, stage, detail });
+}
+
+self.addEventListener('error', (event) => {
+  const msg = event?.error?.message || event?.message || 'Unhandled OCR worker error.';
+  self.postMessage({ id: null, ok: false, error: `Worker error: ${msg}` });
+});
+
+self.addEventListener('unhandledrejection', (event) => {
+  const reason = event?.reason;
+  const msg = reason?.message || String(reason || 'Unhandled OCR worker rejection.');
+  self.postMessage({ id: null, ok: false, error: `Worker rejection: ${msg}` });
+});
+
 self.addEventListener('message', async (event) => {
   const { id, type, payload } = event.data || {};
   try {
     if (type === 'init') {
+      reportStage(id, 'initializing', 'Preparing local model URLs…');
       await disposeInstance();
       const { detBytes, recBytes, detModelName, recModelName, numThreads = 1 } = payload;
       detBlobUrl = URL.createObjectURL(new Blob([detBytes], { type: 'application/x-tar' }));
       recBlobUrl = URL.createObjectURL(new Blob([recBytes], { type: 'application/x-tar' }));
+
+      const wasmPaths = new URL(payload.wasmPaths || ORT_WASM_PATHS, self.location.origin).href;
+      reportStage(id, 'initializing', 'Loading OpenCV & ONNX Runtime WASM…');
 
       ocrInstance = await PaddleOCR.create({
         textDetectionModelName: detModelName || 'PP-OCRv5_mobile_det',
@@ -47,13 +66,14 @@ self.addEventListener('message', async (event) => {
         worker: false, // We are already inside a dedicated Web Worker
         ortOptions: {
           backend: 'wasm',
-          wasmPaths: payload.wasmPaths || ORT_WASM_PATHS,
+          wasmPaths,
           numThreads,
           simd: true,
           proxy: false,
         },
       });
 
+      reportStage(id, 'initializing', 'Finalizing OCR runtime…');
       const summary = ocrInstance.getInitializationSummary?.() || null;
       self.postMessage({ id, ok: true, result: { initialized: true, summary } });
       return;
@@ -88,4 +108,3 @@ self.addEventListener('message', async (event) => {
     });
   }
 });
-

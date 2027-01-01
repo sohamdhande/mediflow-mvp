@@ -1,4 +1,4 @@
-const CACHE = 'mediflow-shell-v10';
+const CACHE = 'mediflow-shell-v11';
 const MODEL_CACHE_PREFIX = 'mediflow-ocr-';
 const PUBLIC_SHELL = ['/static/styles.css', '/manifest.webmanifest', '/static/icons/icon.svg'];
 self.addEventListener('install', (event) => {

@@ -520,7 +520,7 @@ async function handleRetryInitOcr() {
         } else if (p.phase === 'initializing') {
           badge.className = 'ocr-badge warn';
           badge.textContent = 'Initializing OCR';
-          text.textContent = 'Initializing WebAssembly OCR engine…';
+          text.textContent = p.detail || 'Initializing WebAssembly OCR engine…';
         }
       },
     });

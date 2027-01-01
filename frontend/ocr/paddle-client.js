@@ -11,38 +11,79 @@ import {
 import { normalizePaddleResult } from './paddle-engine.js';
 
 const MAX_INFERENCE_DIM = 1920; // Memory-conscious mobile cap while preserving small text
+const INIT_TIMEOUT_MS = 45000;
 
 let worker = null;
 let workerReady = false;
 let lastInitError = null;
+let lastInitStage = 'starting worker';
 let reqSeq = 0;
 const pending = new Map();
+
+function resetWorker(err = null) {
+  if (worker) {
+    try {
+      worker.terminate();
+    } catch {
+      // Ignore terminate errors
+    }
+    worker = null;
+  }
+  workerReady = false;
+  if (err) {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    pending.clear();
+  }
+}
 
 function createWorker() {
   if (worker) return worker;
   worker = new Worker(new URL('./paddle-worker.js', import.meta.url), { type: 'module' });
   worker.addEventListener('message', (event) => {
-    const { id, ok, result, error } = event.data || {};
+    const { id, ok, result, error, stage, detail } = event.data || {};
+    if (stage) {
+      lastInitStage = detail || stage;
+      const entry = pending.get(id);
+      entry?.onStage?.({ phase: stage, detail: lastInitStage, percent: 100 });
+      return;
+    }
+    if (id == null && !ok) {
+      const err = new Error(error || 'OCR worker failed.');
+      resetWorker(err);
+      return;
+    }
     const entry = pending.get(id);
     if (!entry) return;
     pending.delete(id);
+    clearTimeout(entry.timer);
     if (ok) entry.resolve(result);
     else entry.reject(new Error(error || 'OCR worker error.'));
   });
   worker.addEventListener('error', (event) => {
-    const err = new Error(event.message || 'OCR worker crashed.');
-    for (const entry of pending.values()) entry.reject(err);
-    pending.clear();
-    workerReady = false;
+    const err = new Error(event?.error?.message || event.message || 'OCR worker crashed.');
+    resetWorker(err);
   });
   return worker;
 }
 
-function callWorker(type, payload, transfer = []) {
+function callWorker(type, payload, transfer = [], { timeoutMs = 0, onStage = null } = {}) {
   const w = createWorker();
   const id = ++reqSeq;
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    let timer = null;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (!pending.has(id)) return;
+        pending.delete(id);
+        const err = new Error(`OCR ${type} timed out after ${Math.round(timeoutMs / 1000)}s (last step: ${lastInitStage}).`);
+        if (type === 'init') resetWorker(err);
+        else reject(err);
+      }, timeoutMs);
+    }
+    pending.set(id, { resolve, reject, timer, onStage });
     w.postMessage({ id, type, payload }, transfer);
   });
 }
@@ -120,7 +161,11 @@ export async function ensureWorkerInitialized({ onProgress } = {}) {
         wasmPaths: ORT_WASM_PATHS,
         numThreads: 1, // Conservative mobile-safe WASM thread count (no COOP/COEP required)
       },
-      [detCopy, recCopy]
+      [detCopy, recCopy],
+      {
+        timeoutMs: INIT_TIMEOUT_MS,
+        onStage: (info) => onProgress?.(info),
+      }
     );
     workerReady = true;
     lastInitError = null;
