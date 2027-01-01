@@ -244,7 +244,10 @@ def validate_group(
                 severity="error",
                 category="duplicate",
                 field="invoice_number",
-                message=f"An invoice with the same supplier GSTIN and invoice number already exists in history (group {existing_invoice_match}). Verify to avoid duplicate posting.",
+                message=(
+                    f"Same supplier GSTIN and invoice number already exist in scan history (group {existing_invoice_match}). "
+                    "If this is an intentional rescan, remove the older scan in History before approving; otherwise cancel this duplicate."
+                ),
             )
         )
 
@@ -527,6 +530,30 @@ def validate_group(
                 field="net_amount",
                 message=f"Detected {shifted_hits} row(s) whose net amount matches the NEXT medicine's calculated amount. Table columns are shifted — re-extract before approving.",
             ))
+
+    # --- Supplier-agnostic price ratio outlier check (e.g. catches 199.10 vs 190.10 when S.P./T.P. is 0.90) ---
+    if len(items) >= 3:
+        ratios: list[tuple[dict[str, Any], Decimal, Decimal, Decimal]] = []
+        for it in items:
+            sp = to_decimal(it.get("billing_rate"))
+            tp = to_decimal(it.get("ptr"))
+            if sp is not None and tp is not None and tp > 0 and sp > 0:
+                ratios.append((it, sp / tp, sp, tp))
+        if len(ratios) >= 3:
+            sorted_r = sorted(r[1] for r in ratios)
+            median_r = sorted_r[len(sorted_r) // 2]
+            consistent_count = sum(1 for _, r, _, _ in ratios if abs(r - median_r) <= Decimal("0.01"))
+            if consistent_count >= max(3, len(ratios) - 1):
+                for it, r, sp, tp in ratios:
+                    if abs(r - median_r) > Decimal("0.02"):
+                        issues.append(_issue(
+                            code="PRICE_RATIO_OUTLIER", severity="review", category="financial",
+                            item_id=it["id"], field="ptr",
+                            message=(
+                                f"{it.get('item_name') or 'Row'}: billing rate ({sp:.2f}) / PTR ({tp:.2f}) = {r:.3f}, "
+                                f"whereas other rows consistently use ~{median_r:.3f}. Check printed digit (e.g. 0 vs 9)."
+                            ),
+                        ))
 
     # --- Header totals reconciliation ---
     for field, total in (("taxable", sum_taxable), ("cgst", sum_cgst), ("sgst", sum_sgst), ("igst", sum_igst)):

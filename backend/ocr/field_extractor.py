@@ -14,7 +14,7 @@ LABEL_PATTERNS: dict[str, re.Pattern[str]] = {
     "supplier_gstin": re.compile(r"\bgst(?:in|\s*no\.?)?\s*[:\-]?", re.IGNORECASE),
     "order_number": re.compile(r"(?:order|p\.?o\.?)\s*(?:no\.?|number)\s*[:\-]?", re.IGNORECASE),
     "buyer_code": re.compile(r"(?:customer|cust\.?|party|dealer|buyer)\s*code\s*[:\-]?", re.IGNORECASE),
-    "irn": re.compile(r"\birn\s*(?:no\.?)?\s*[:\-]?", re.IGNORECASE),
+    "irn": re.compile(r"\b(?:irn|i\.?r\.?)\s*(?:no\.?|number)?\s*[:\-]?", re.IGNORECASE),
     "eway_bill": re.compile(r"e[\-\s]?way\s*bill\s*(?:no\.?)?\s*[:\-]?", re.IGNORECASE),
     "invoice_total_before_rounding": re.compile(r"(?:net\s*invoice\s*(?:amt|amount)|sub\s*total)\s*[:\-]?", re.IGNORECASE),
     "round_off": re.compile(r"round(?:ing)?\s*off\s*[:\-]?", re.IGNORECASE),
@@ -59,12 +59,19 @@ def extract_labeled_fields(ocr_result: OcrPageResult) -> dict[str, dict[str, Any
                     h = max(1, bottom - y)
                     is_vertical = h > w * 1.4
                     if is_vertical:
-                        # Sideways 90° text: value sits immediately below/above along the same x-column.
+                        # Sideways 90° text: value sits either immediately below along the same x-column,
+                        # OR on the immediately adjacent line (for wrapped values like IR NO. + hex hash).
                         nearby = [
                             other for other in lines
                             if other is not line
-                            and abs(other.bbox[0] - x) < max(w * 0.9, 12)
-                            and bottom - 3 <= other.bbox[1] <= bottom + 10 * w
+                            and (
+                                (abs(other.bbox[0] - x) < max(w * 0.9, 12)
+                                 and bottom - 3 <= other.bbox[1] <= bottom + 10 * w)
+                                or (key == "irn"
+                                    and abs(other.bbox[1] - y) <= max(w * 1.5, 24)
+                                    and 0 <= x - other.bbox[2] + w <= max(w * 2.5, 40)
+                                    and re.match(r"^[0-9a-fA-F]{16,}$", other.text.strip()))
+                            )
                         ]
                     else:
                         nearby = [

@@ -275,3 +275,44 @@ def test_vertical_colon_prefixed_gstins_and_plain_date_extract_cleanly():
     assert fields["invoice_date"]["value"] == "30/12/2026"
     assert fields["due_date"]["value"] == "19/01/2027"
 
+
+def test_price_ratio_outlier_catches_digit_error_without_hardcoding():
+    items = [
+        {"id": "1", "item_name": "ACCUZON PLUS 1.5 GM", "batch_number": "CSDP26115", "expiry_date": "08/2028", "paid_quantity": "60", "billing_rate": "171.09", "ptr": "199.10", "net_amount": "2053.08"},
+        {"id": "2", "item_name": "ACCUZON PLUS 375",    "batch_number": "18260234A", "expiry_date": "12/2027", "paid_quantity": "50", "billing_rate": "57.69",  "ptr": "64.10",  "net_amount": "1326.87"},
+        {"id": "3", "item_name": "ACCUZON PLUS 750",    "batch_number": "18263921B", "expiry_date": "07/2028", "paid_quantity": "30", "billing_rate": "89.35",  "ptr": "99.28",  "net_amount": "1233.03"},
+        {"id": "4", "item_name": "BIONECT",             "batch_number": "18264203A", "expiry_date": "08/2029", "paid_quantity": "10", "billing_rate": "136.90", "ptr": "152.11", "net_amount": "1245.79"},
+    ]
+    _, issues, _ = validate_group(
+        group={"is_non_invoice": False, "grouping_confidence": 0.99},
+        header={"supplier_name": "S", "supplier_gstin": "27AAACM4100C1Z9", "invoice_number": "1", "invoice_date": "30/12/2026", "buyer_name": "B"},
+        pages=[{"id": "p1", "role": "invoice_page", "page_order": 1, "printed_page_number": 1, "printed_total_pages": 1}],
+        batches=[{"batch_index": 0, "status": "succeeded", "page_numbers": [1]}],
+        items=items,
+    )
+    outliers = [i for i in issues if i["code"] == "PRICE_RATIO_OUTLIER"]
+    assert len(outliers) == 1
+    assert outliers[0]["item_id"] == "1"
+    assert "199.10" in outliers[0]["message"]
+
+
+def test_ir_no_extracts_adjacent_wrapped_hex_line_without_copying_vision():
+    from backend.ocr.base import OcrLine, OcrPageResult
+    from backend.ocr.field_extractor import extract_labeled_fields
+
+    ocr = OcrPageResult(
+        engine="paddleocr-js",
+        page_number=1,
+        width=899,
+        height=1599,
+        orig_width=899,
+        orig_height=1599,
+        full_text="",
+        lines=[
+            OcrLine(text="IR NO.", bbox=[745, 944, 759, 986], orig_bbox=[745, 944, 759, 986], confidence=0.98),
+            OcrLine(text="32edc796824a001fc00f781db777067fe2ef159d2999c58", bbox=[726, 940, 751, 1252], orig_bbox=[726, 940, 751, 1252], confidence=0.99),
+        ],
+    )
+    fields = extract_labeled_fields(ocr)
+    assert fields["irn"]["value"] == "32edc796824a001fc00f781db777067fe2ef159d2999c58"
+
