@@ -387,3 +387,82 @@ def test_po_number_and_cheque_number_are_extracted_separately():
     assert fields["order_number"]["value"] == "2515"
     assert fields["cheque_number"]["value"] == "086150"
 
+
+def test_discount_table_recovers_noisy_ocr_lines_and_filters_bad_fg_code():
+    from backend.ocr.discount_table import reconcile_table
+    from backend.schemas import SinglePageResponse
+
+    # Exact noisy Tesseract strings observed on the real Macleods photograph (both enhanced and unenhanced runs),
+    # including glyph noise (`»—-`, `«`, `—«-`), merged/dropped decimals (`6.84500`, `144747`, `415780`),
+    # an OCR `O` typo (`FGO000256`, `FGO011152`), and `SGST 2.50 % 43,395.72 334.89`.
+    lines = [
+        "1 FG000258 30042012 ACCUZONPLUS1.5GM PREP VIAL = CSDP26115 08/2028 0.00 © ©-249.50 19.10 »—-171.09 60 10,265.40 80 —- 8,212.32 250% 250% 0.00% 2,053.08",
+        "2 FGO000256 30062019 ACCUZON PLUS 375 MPL VIAL 18260234A 1212027 0.00 84.13 64.10 57.69 50 2,884.50 54 1,557.63 2.50% 250% 0.00% 1,326.87]",
+        "3  FG000257 30042019 ACCUZON PLUS 750 MPL VIAL 16263921B 07/2028 0.00 . 130.31 96.28 89.35 30 2,680.50 54 144747 2.50% 2.50% 0.00% 1,233.03",
+        "4 FG011152 30049099 BIONECT MPL 15GM 18264203A 08/2029 0,00 199.65 152.11 136.90 10 1,369.00 9 123.21 2.50% 2.50% 0.00% 1,245.79",
+        "5 FG016287 30043912 MACPRED 125 SRHPL VIAL MFDFO3 08/2028 0.00 399.28 304,22 «273.80 25 6.84500 28 1,916.60 2.50% 2.50% 0.00 % 4,928.40",
+        "6 FG013657 30042019 MACTAX 1 GM MPL VIAL 182649530 10/2028 0.00 42.93 32.71 29.44 50 1,472.00 16 235.52 2.50% 250% 0.00% 1,236.48)",
+        "7 FG000284 30042018 ZONAMAX ES MPL VIAL 18264580A 09/2028 0.00 303.18 230,99 —«-207.89 20 415780 67 2,785.73 2.50 % 2.50% 0.00 % 1,372.07",
+        "TOTAL: 29,674.20 16,278.48 13,395.72",
+        "CGST 2.50 % 13,395.72 334.89",
+        "SGST 2.50 % 43,395.72 334.89",
+    ]
+    bad = SinglePageResponse.model_validate({
+        "doc_type": "invoice_header",
+        "page_number": 1,
+        "total_pages": 3,
+        "header": {
+            "supplier_name": "MACLEODS PHARMACEUTICALS LTD",
+            "supplier_gstin": "27AAACM4100C1Z9",
+            "invoice_number": "2614021284-15",
+            "invoice_date": "30/12/2026",
+            "buyer_name": "SARASWATI MEDICAL & GENERAL STORES",
+            "buyer_gstin": "27AANFS0213N1ZZ",
+            "taxable_total": "16278.48",
+            "cgst_total": "13395.72",
+            "sgst_total": "13395.72",
+            "invoice_total": "334.89",
+        },
+        "items": [
+            {"source_page": 1, "row_number": 1, "material_code": "30042019", "item_name": "ACCUZON PLUS 1.5 GM", "hsn_code": "30042019", "batch_number": "CSDP26115", "expiry_date": "08/2028", "paid_quantity": "80", "discount_percent": "80", "discount_amount": "8212.32", "billing_rate": "171.09", "ptr": "190.10", "net_amount": "2053.08"},
+            {"source_page": 1, "row_number": 2, "material_code": "30042019", "item_name": "ACCUZON PLUS 375", "hsn_code": "30042019", "batch_number": "18260234A", "expiry_date": "12/2027", "paid_quantity": "50", "discount_percent": "54", "discount_amount": "1557.63", "billing_rate": "57.69", "ptr": "64.10", "net_amount": "1233.03"},
+            {"source_page": 1, "row_number": 3, "material_code": "30042019", "item_name": "ACCUZON PLUS 750", "hsn_code": "30042019", "batch_number": "18263921B", "expiry_date": "07/2028", "paid_quantity": "30", "discount_percent": "54", "discount_amount": "1447.47", "billing_rate": "89.35", "ptr": "96.28", "net_amount": "1245.79"},
+            {"source_page": 1, "row_number": 4, "material_code": "30042099", "item_name": "BIONECT", "hsn_code": "30042099", "batch_number": "18264203A", "expiry_date": "08/2029", "paid_quantity": "10", "discount_percent": "9", "discount_amount": "123.21", "billing_rate": "136.90", "ptr": "152.11", "net_amount": "4928.40"},
+            {"source_page": 1, "row_number": 5, "material_code": "30043912", "item_name": "MACPRED 125", "hsn_code": "30043912", "batch_number": "MFDF03", "expiry_date": "08/2028", "paid_quantity": "25", "discount_percent": "28", "discount_amount": "1916.60", "billing_rate": "273.80", "ptr": "304.22", "net_amount": "1236.48"},
+            {"source_page": 1, "row_number": 6, "material_code": "30042019", "item_name": "MACTAX 1 GM", "hsn_code": "30042019", "batch_number": "18264953A", "expiry_date": "10/2028", "paid_quantity": "50", "discount_percent": "16", "discount_amount": "235.52", "billing_rate": "29.44", "ptr": "32.71", "net_amount": "1372.07"},
+            {"source_page": 1, "row_number": 7, "material_code": "30042019", "item_name": "ZONAMAX ES", "hsn_code": "30042019", "batch_number": "18264580A", "expiry_date": "09/2028", "paid_quantity": "20", "discount_percent": "67", "discount_amount": "2785.73", "billing_rate": "207.89", "ptr": "230.99", "taxable_value": "1,3395.72", "net_amount": "1,3395.72"},
+        ],
+    })
+    assert reconcile_table(bad, lines) is True
+    assert [it.paid_quantity for it in bad.items] == ["60", "50", "30", "10", "25", "50", "20"]
+    assert [it.discount_percent for it in bad.items] == ["80", "54", "54", "9", "28", "16", "67"]
+    assert [it.net_amount for it in bad.items] == ["2053.08", "1326.87", "1233.03", "1245.79", "4928.40", "1236.48", "1372.07"]
+    # Dominant `FG\d{6}` codes are restored; HSN copies are never kept; OCR typo `FGO000256` is rejected.
+    assert [it.material_code for it in bad.items] == [
+        "FG000258", None, "FG000257", "FG011152", "FG016287", "FG013657", "FG000284"
+    ]
+    assert bad.header.taxable_total == "13395.72"
+    assert bad.header.cgst_total == "334.89"
+    assert bad.header.sgst_total == "334.89"
+    assert bad.header.invoice_total is None
+
+    # Validate: zero shifted-row/HSN/subtotal/tax errors remain; Row 2 blank code & Row 3 smudged PTR stay `review`.
+    status, issues, missing = validate_group(
+        group={"is_non_invoice": False, "grouping_confidence": 0.99, "expected_total_pages": 3},
+        header=bad.header.model_dump(),
+        pages=[{"id": "p1", "role": "invoice_page", "page_order": 1, "printed_page_number": 1, "printed_total_pages": 3}],
+        batches=[{"batch_index": 0, "status": "succeeded", "page_numbers": [1]}],
+        items=[dict(it.model_dump(), id=str(i)) for i, it in enumerate(bad.items)],
+    )
+    assert status == "error"  # only because pages 2 and 3 are missing
+    assert missing == [2, 3]
+    codes = {i["code"] for i in issues}
+    assert codes == {"MISSING_PAGES", "MISSING_ITEM_CODE", "PRICE_RATIO_OUTLIER"}
+
+
+def test_discount_table_rejects_unpunctuated_integer_line_and_bad_dominant_code():
+    from backend.ocr.discount_table import _read_line
+
+    # Pure integer tokens must never be divided by 100 as cents.
+    assert _read_line("1 ACME 100 60 6000 50 3000 2.50% 2.50% 3000") is None
+

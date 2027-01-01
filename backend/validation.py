@@ -373,6 +373,12 @@ def validate_group(
                 field="material_code", item_id=item["id"],
                 message=f"{label}: item code '{mat_code}' matches HSN code. Extract the printed product/FG code or leave blank.",
             ))
+        elif not mat_code and len(items) >= 2 and sum(1 for it in items if (it.get("material_code") or "").strip()) * 2 >= len(items):
+            item_issues.append(_issue(
+                code="MISSING_ITEM_CODE", severity="review", category="medicine",
+                field="material_code", item_id=item["id"],
+                message=f"{label}: product code is blank while other rows on this invoice have one. Verify from the photograph.",
+            ))
         if mfr_name and batch and mfr_name.casefold() == batch.casefold():
             item_issues.append(_issue(
                 code="MANUFACTURER_LOOKS_LIKE_BATCH", severity="review", category="medicine",
