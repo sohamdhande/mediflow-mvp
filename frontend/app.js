@@ -972,7 +972,7 @@ async function loadGroupEvidence(groupId) {
       listEl.innerHTML = '<div class="muted small">Click <strong>Verify with OCR</strong> to cross-check invoice number, GSTINs &amp; dates with image crops.</div>';
       return;
     }
-    listEl.innerHTML = rows.map((ev) => `
+    const renderRow = (ev) => `
       <div class="evidence-row ${escapeHtml(ev.status)}" data-field="${escapeHtml(ev.field_name)}" data-group="${groupId}" data-version="${escapeHtml(ev.id + ':' + ev.updated_at)}">
         <div class="evidence-top">
           <strong class="evidence-label">${escapeHtml(ev.field_name.replaceAll('_', ' '))}</strong>
@@ -992,7 +992,19 @@ async function loadGroupEvidence(groupId) {
           ${ev.confirmed ? '<span class="muted small">✓ Confirmed</span>' : !ev.raw_value ? '' : `<button class="button button-primary button-sm" data-confirm-evidence="${escapeHtml(ev.field_name)}" type="button">Use displayed value</button>`}
         </div>
       </div>
-    `).join('');
+    `;
+    const openRows = rows.filter((ev) => !ev.confirmed && ev.status !== 'verified');
+    const verifiedRows = rows.filter((ev) => ev.confirmed || ev.status === 'verified');
+    let html = '';
+    if (openRows.length) {
+      html += openRows.map(renderRow).join('');
+    } else {
+      html += '<div class="muted small">✓ All critical fields are verified.</div>';
+    }
+    if (verifiedRows.length) {
+      html += `<details class="verified-details"><summary>✓ ${verifiedRows.length} verified field(s) — tap to inspect</summary><div class="evidence-list">${verifiedRows.map(renderRow).join('')}</div></details>`;
+    }
+    listEl.innerHTML = html;
   } catch (err) {
     if (seq === state.evidenceSeq) listEl.textContent = 'Unable to load evidence. ' + err.message;
   }

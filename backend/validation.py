@@ -4,7 +4,7 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from backend.critical_fields import parse_date_preserve_raw
+from backend.critical_fields import parse_date_preserve_raw, validate_gstin_checksum
 from backend.dedup import flag_duplicate_items
 from backend.grouping import detect_missing_pages, norm_gstin, norm_invoice_no
 
@@ -177,8 +177,16 @@ def validate_group(
     sup_gstin = norm_gstin(header.get("supplier_gstin"))
     if not sup_gstin:
         issues.append(_issue(code="MISSING_SUPPLIER_GSTIN", severity="review", category="invoice", field="supplier_gstin", message="Supplier GSTIN was not detected."))
-    elif not GSTIN_RE.match(sup_gstin):
-        issues.append(_issue(code="INVALID_SUPPLIER_GSTIN", severity="review", category="invoice", field="supplier_gstin", message=f"Supplier GSTIN '{header.get('supplier_gstin')}' does not match the 15-character Indian GSTIN format."))
+    else:
+        ok, err_msg = validate_gstin_checksum(sup_gstin)
+        if not ok:
+            issues.append(_issue(code="INVALID_SUPPLIER_GSTIN", severity="error", category="invoice", field="supplier_gstin", message=f"Supplier GSTIN '{header.get('supplier_gstin')}' is invalid: {err_msg}"))
+
+    buy_gstin = norm_gstin(header.get("buyer_gstin"))
+    if buy_gstin:
+        ok, err_msg = validate_gstin_checksum(buy_gstin)
+        if not ok:
+            issues.append(_issue(code="INVALID_BUYER_GSTIN", severity="error", category="invoice", field="buyer_gstin", message=f"Buyer GSTIN '{header.get('buyer_gstin')}' is invalid: {err_msg}"))
 
     inv_no = norm_invoice_no(header.get("invoice_number"))
     if not inv_no:
@@ -306,6 +314,21 @@ def validate_group(
         item_issues.extend(_invalid_numbers(item, ROW_AMOUNTS, label, item["id"]))
         batch = (item.get("batch_number") or "").strip()
         expiry = (item.get("expiry_date") or "").strip()
+        mat_code = (item.get("material_code") or "").strip()
+        hsn_code = (item.get("hsn_code") or "").strip()
+        mfr_name = (item.get("manufacturer_name") or "").strip()
+        if mat_code and hsn_code and mat_code == hsn_code:
+            item_issues.append(_issue(
+                code="ITEM_CODE_IS_HSN", severity="error", category="medicine",
+                field="material_code", item_id=item["id"],
+                message=f"{label}: item code '{mat_code}' matches HSN code. Extract the printed product/FG code or leave blank.",
+            ))
+        if mfr_name and batch and mfr_name.casefold() == batch.casefold():
+            item_issues.append(_issue(
+                code="MANUFACTURER_LOOKS_LIKE_BATCH", severity="review", category="medicine",
+                field="manufacturer_name", item_id=item["id"],
+                message=f"{label}: manufacturer '{mfr_name}' matches batch number. Check shifted columns.",
+            ))
         if batch and (MONTH_YEAR.fullmatch(batch) or batch.casefold() == expiry.casefold()):
             item_issues.append(_issue(code="BATCH_LOOKS_LIKE_DATE", severity="review", category="medicine",
                                       field="batch_number", item_id=item["id"],
@@ -431,6 +454,41 @@ def validate_group(
 
         issues.extend(item_issues)
 
+    # --- Column-shift & subtotal-as-row detection (catches Macleods-style shifted net amounts) ---
+    taxable_header = to_decimal(header.get("taxable_total"))
+    if len(items) >= 2:
+        row_nets = [to_decimal(it.get("net_amount")) for it in items]
+        last_net = row_nets[-1]
+        if last_net is not None and taxable_header is not None and abs(last_net - taxable_header) <= Decimal("0.05"):
+            issues.append(_issue(
+                code="SUBTOTAL_IN_MEDICINE_ROW", severity="error", category="financial",
+                item_id=items[-1]["id"], field="net_amount",
+                message=f"{items[-1].get('item_name') or 'Last row'} net amount ({last_net:.2f}) matches the page/invoice subtotal ({taxable_header:.2f}). Table amounts appear shifted.",
+            ))
+        # Check if row i's net_amount matches row i-1's expected discounted amount (row shifted UP by 1).
+        def _expected_row_pre_tax(it: dict[str, Any]) -> Decimal | None:
+            qty = to_decimal(it.get("paid_quantity")) or to_decimal(it.get("invoice_quantity"))
+            rate = to_decimal(it.get("billing_rate")) or to_decimal(it.get("ptr")) or to_decimal(it.get("purchase_rate"))
+            if qty is None or rate is None:
+                return None
+            disc_pct = to_decimal(it.get("discount_percent")) or Decimal("0")
+            return qty * rate * (Decimal("1") - disc_pct / Decimal("100"))
+
+        shifted_hits = 0
+        for i in range(len(items) - 1):
+            exp_next = _expected_row_pre_tax(items[i + 1])
+            net_cur = row_nets[i]
+            exp_cur = _expected_row_pre_tax(items[i])
+            if exp_next is not None and net_cur is not None and exp_cur is not None:
+                if abs(net_cur - exp_next) <= Decimal("1.00") and abs(net_cur - exp_cur) > Decimal("5.00"):
+                    shifted_hits += 1
+        if shifted_hits >= 2:
+            issues.append(_issue(
+                code="SHIFTED_ROW_AMOUNTS", severity="error", category="financial",
+                field="net_amount",
+                message=f"Detected {shifted_hits} row(s) whose net amount matches the NEXT medicine's calculated amount. Table columns are shifted — re-extract before approving.",
+            ))
+
     # --- Header totals reconciliation ---
     for field, total in (("taxable", sum_taxable), ("cgst", sum_cgst), ("sgst", sum_sgst), ("igst", sum_igst)):
         key = f"{field}_total"
@@ -443,21 +501,27 @@ def validate_group(
                                      message=f"{field.upper()} rows add up to {total:.2f}, printed total is {amount:.2f}."))
     inv_total = to_decimal(header.get("invoice_total"))
     round_off = to_decimal(header.get("round_off")) or Decimal("0")
+    cgst_hdr = to_decimal(header.get("cgst_total")) or Decimal("0")
+    sgst_hdr = to_decimal(header.get("sgst_total")) or Decimal("0")
+    igst_hdr = to_decimal(header.get("igst_total")) or Decimal("0")
     if inv_total is not None and items and sum_net_count != len(items):
         issues.append(_issue(code="INCOMPLETE_NET_TOTAL", severity="review", category="financial",
                              field="invoice_total",
                              message=f"Only {sum_net_count} of {len(items)} rows have readable net amounts. Check totals manually."))
     if inv_total is not None and sum_net_count == len(items) and sum_net_count > 0:
-        expected_total = sum_net + round_off
+        expected_inclusive = sum_net + round_off
+        expected_plus_footer_tax = sum_net + cgst_hdr + sgst_hdr + igst_hdr + round_off
         tolerance = MONEY_TOLERANCE if header.get("round_off") else Decimal("0.50")
-        if abs(expected_total - inv_total) > tolerance:
+        matches_inclusive = abs(expected_inclusive - inv_total) <= tolerance
+        matches_plus_tax = abs(expected_plus_footer_tax - inv_total) <= tolerance
+        if not matches_inclusive and not matches_plus_tax:
             issues.append(
                 _issue(
                     code="INVOICE_TOTAL_MISMATCH",
                     severity="review",
                     category="financial",
                     field="invoice_total",
-                    message=f"Sum of item net amounts ({sum_net:.2f}) + round off ({round_off:.2f}) = {expected_total:.2f}, printed invoice total is {inv_total:.2f}. Check supplier discount/TDS/freight conventions.",
+                    message=f"Sum of item net amounts ({sum_net:.2f}) + round off ({round_off:.2f}) = {expected_inclusive:.2f} (or with footer GST: {expected_plus_footer_tax:.2f}), printed invoice total is {inv_total:.2f}. Check supplier discount/TDS/freight conventions.",
                 )
             )
 

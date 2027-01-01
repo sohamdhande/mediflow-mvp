@@ -12,6 +12,7 @@ VOCABULARY = set("""
 invoice gst gstin cgst sgst igst date ltd supply amount code address total road pharma tax bill state
 buyer batch qty mrp name medical terms page pack rate bank drug description goods number material
 tablets price value expiry taxable transport payment customer discount net quantity order sales
+gross scheme hsn ptr pts mfg exp free disc grand payable product pharmaceuticals macleods mankind
 """.split())
 
 
@@ -51,7 +52,8 @@ def reading_rotation(image: Image.Image) -> tuple[int, str | None]:
         return 0, "Auto-rotation unavailable. Check page direction."
     best, second = sorted(scores, key=scores.get, reverse=True)[:2]
     score, hits = scores[best]
-    if hits < 3 or score < max(25, scores[second][0] * 1.6):
+    ratio = 1.35 if hits >= 5 else 1.6
+    if hits < 3 or score < max(25, scores[second][0] * ratio):
         return 0, "Uncertain text orientation. Check page direction and image clarity."
     if best:
         return best, f"Rotated {best}° counterclockwise using local text recognition"

@@ -458,6 +458,26 @@ body,.main-area,.topbar,.card,.upload-zone,.field input,.field select,.button,.m
 .ocr-meta-v{display:block;font-size:11px;font-weight:600;color:var(--ink);word-break:break-word}
 .ocr-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
+/* --- P2 Simplified Mobile Review UI --- */
+.verified-details{margin-top:8px;border:1px solid var(--line);border-radius:10px;padding:8px 12px;background:var(--soft)}
+.verified-details>summary{cursor:pointer;font-size:11px;font-weight:600;color:var(--green);list-style:none}
+:root[data-theme="dark"] .verified-details>summary{color:#4ade80}
+.verified-details>summary::-webkit-details-marker{display:none}
+.verified-details[open]>summary{margin-bottom:8px}
+@media(max-width:760px){
+  .table-wrap{overflow:visible}
+  .review-table{min-width:0;display:block}
+  .review-table thead{display:none}
+  .review-table tbody{display:grid;gap:10px}
+  .review-table tr{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--soft)}
+  .review-table td{display:block;border:0;padding:2px 0;white-space:normal;font-size:11px}
+  .review-table td:nth-child(3){grid-column:1 / -1}
+  .review-table .medicine-name{max-width:none;font-size:12px}
+  .review-table td:last-child{grid-column:1 / -1;display:flex;gap:8px;justify-content:flex-end;padding-top:6px;border-top:1px solid var(--line)}
+  .form-grid{grid-template-columns:1fr 1fr}
+  .modal-grid{grid-template-columns:1fr 1fr}
+}
+
 /* Scan progress, review and export controls */
 .ocr-engine-card,.ocr-engine-head>div,.ocr-progress-wrap,.review-right-col,.photo-viewer-card {min-width:0}
 .ocr-engine-card,.issue-msg,.archive-links,.evidence-value,.evidence-meta,#scanReport {overflow-wrap:anywhere}

@@ -88,6 +88,13 @@ Strict extraction rules:
     Only leave paid_quantity null when a scheme/free quantity makes the split genuinely ambiguous.
 18. For taxable_value, ALWAYS extract the AFTER-DISCOUNT, PRE-GST amount (the base amount that CGST/SGST/IGST % multiplies against), NOT the gross pre-discount amount.
     If the invoice prints both gross amount and discounted net amount before tax, put the discounted pre-tax amount in taxable_value (and net_amount if no separate post-tax line total is printed).
+19. NEVER shift columns across rows. Align each row horizontally with its own printed line so each medicine keeps its own batch, expiry, manufacturer, and net_amount.
+    NEVER assign a page subtotal or grand total to the last medicine row.
+20. If an invoice prints only GST % on each medicine row and GST amounts in the footer, leave item cgst_amount, sgst_amount, and igst_amount null/omitted. NEVER enter "0" for an unprinted tax amount.
+21. In the footer, NEVER put Trade Discount into taxable_total, and NEVER put taxable_total into cgst_total/sgst_total.
+    On multi-page bills (e.g. "Page 1 of 3") where no final payable total is printed on this page, set invoice_total to null.
+22. NEVER put an HSN code in material_code (use the printed product/FG code if present, else null).
+    NEVER put a batch number in manufacturer_name.
 
 Return compact JSON only. Always include header, items, source_page and row_number.
 Omit unavailable optional fields instead of repeating nulls. Use arrays for warnings.

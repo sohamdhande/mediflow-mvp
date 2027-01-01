@@ -1018,7 +1018,11 @@ def approve_group_route(
         pipeline._validate_in_conn(conn, group_id)
         has_rows = conn.execute("SELECT 1 FROM medicine_items WHERE group_id=?", (group_id,)).fetchone()
         errors = conn.execute("""SELECT COUNT(*) FROM validation_issues
-                                 WHERE group_id=? AND (acknowledged=0 OR code IN ('INVALID_NUMBER','EMPTY_EXPORT_QUANTITY'))""",
+                                 WHERE group_id=? AND (acknowledged=0 OR code IN (
+                                     'INVALID_NUMBER','EMPTY_EXPORT_QUANTITY',
+                                     'SUBTOTAL_IN_MEDICINE_ROW','SHIFTED_ROW_AMOUNTS',
+                                     'ITEM_CODE_IS_HSN','INVALID_SUPPLIER_GSTIN','INVALID_BUYER_GSTIN'
+                                 ))""",
                               (group_id,)).fetchone()[0]
         if has_rows and not errors:
             conn.execute(
@@ -1464,7 +1468,7 @@ def correct_evidence_route(
 
 
 def _resolve_evidence(group_id, field_name, correction, request, user):
-    from backend.critical_fields import normalize_identifier_for_search, parse_date_preserve_raw
+    from backend.critical_fields import normalize_identifier_for_search, parse_date_preserve_raw, validate_gstin_checksum
     if field_name not in ("invoice_number", "supplier_gstin", "buyer_gstin", "invoice_date", "order_number", "irn"):
         raise HTTPException(400, "Unsupported evidence field.")
     now = db.utc_now()
@@ -1480,6 +1484,10 @@ def _resolve_evidence(group_id, field_name, correction, request, user):
         value = (correction if correction is not None else row["raw_value"] or "").strip()
         if not value:
             raise HTTPException(400, "Enter the exact printed value before confirming.")
+        if field_name in ("supplier_gstin", "buyer_gstin"):
+            ok, err_msg = validate_gstin_checksum(value)
+            if not ok:
+                raise HTTPException(422, f"Cannot verify invalid {field_name.replace('_', ' ')}: {err_msg}")
         normalized = normalize_identifier_for_search(value)
         if field_name == "invoice_date":
             normalized = parse_date_preserve_raw(value)["normalized"]
