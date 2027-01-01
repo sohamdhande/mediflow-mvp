@@ -1,4 +1,8 @@
-"""Flexible layout detector separating header, table header, medicine rows, totals, and footer."""
+"""Flexible layout detector separating header, table header, medicine rows, totals, and footer.
+
+Supports BOTH single-line and multi-line wrapped table headers (common on Indian pharma bills
+like Mankind, Akumentis, and Zuventus) as well as repeated table headers on continuation pages.
+"""
 from __future__ import annotations
 
 import re
@@ -9,7 +13,8 @@ TABLE_HEADER_KEYWORDS = (
     "description", "product", "item", "particular", "material",
     "hsn", "pack", "batch", "exp", "mfg", "mrp", "ptr", "pts",
     "qty", "quantity", "free", "bonus", "disc", "taxable",
-    "cgst", "sgst", "igst", "rate", "amount", "net",
+    "cgst", "sgst", "igst", "rate", "amount", "amo", "net",
+    "date", "cess", "use", "before",
 )
 
 TOTALS_RE = re.compile(
@@ -34,29 +39,80 @@ def _union_bbox(lines: list[OcrLine]) -> list[int]:
     ]
 
 
-def is_table_header_line(text: str) -> bool:
+def _keyword_hits(text: str) -> set[str]:
     low = text.lower()
-    hits = sum(1 for kw in TABLE_HEADER_KEYWORDS if kw in low)
-    return hits >= 3
+    return {kw for kw in TABLE_HEADER_KEYWORDS if kw in low}
+
+
+def is_table_header_line(text: str) -> bool:
+    return len(_keyword_hits(text)) >= 3
+
+
+def _find_table_header_span(lines: list[OcrLine]) -> tuple[int, int] | None:
+    """
+    Find the first single-line OR multi-line wrapped table header span (start_idx, end_idx inclusive).
+    Uses a sliding window of up to 4 consecutive lines within <= 85px vertical gap.
+    """
+    n = len(lines)
+    for i in range(n):
+        single_hits = _keyword_hits(lines[i].text)
+        # Skip obvious shipping/address lines that happen to mention 'material'/'date'
+        if len(single_hits) >= 3 and ("description" in single_hits or "batch" in single_hits or "hsn" in single_hits or "mrp" in single_hits or "qty" in single_hits):
+            end = i
+            while end + 1 < n and (lines[end + 1].bbox[1] - lines[end].bbox[1]) <= 30:
+                nxt_hits = _keyword_hits(lines[end + 1].text)
+                if nxt_hits and len(nxt_hits & {"batch", "exp", "mfg", "date", "disc", "cgst", "sgst", "igst", "net", "amount", "amo", "qty", "mrp", "ptr", "pts", "cess", "use", "before"}) >= 1:
+                    end += 1
+                else:
+                    break
+            return i, end
+
+        # Multi-line wrapped header window (e.g. Mankind: line 1 = Material Description, line 2 = Mfg Name, line 3 = Batch / Amount, line 4 = Exp Date / Net Amo)
+        window_hits = set(single_hits)
+        last_y = lines[i].bbox[1]
+        for j in range(i + 1, min(n, i + 4)):
+            if (lines[j].bbox[1] - last_y) > 45:
+                break
+            last_y = lines[j].bbox[1]
+            window_hits.update(_keyword_hits(lines[j].text))
+            has_core = bool(window_hits & {"description", "material", "batch", "hsn", "mrp", "qty", "ptr", "pts"})
+            if has_core and len(window_hits) >= 4:
+                end = j
+                while end + 1 < n and (lines[end + 1].bbox[1] - lines[end].bbox[1]) <= 26:
+                    nxt_hits = _keyword_hits(lines[end + 1].text)
+                    if nxt_hits & {"batch", "exp", "mfg", "cgst", "sgst", "igst", "net", "amo", "amount", "disc"}:
+                        end += 1
+                    else:
+                        break
+                return i, end
+    return None
 
 
 def detect_layout_regions(ocr_result: OcrPageResult) -> list[LayoutRegion]:
     """Segment OCR lines into semantic invoice regions without assuming a fixed supplier layout."""
     sorted_lines = sorted(ocr_result.lines, key=lambda ln: (ln.bbox[1], ln.bbox[0]))
-    header_lines: list[OcrLine] = []
-    table_header_lines: list[OcrLine] = []
+    if not sorted_lines:
+        return []
+
+    span = _find_table_header_span(sorted_lines)
+    if span is None:
+        return [LayoutRegion(region_type="header", bbox=_union_bbox(sorted_lines), lines=sorted_lines)]
+
+    h_start, h_end = span
+    header_lines = sorted_lines[:h_start]
+    table_header_lines = sorted_lines[h_start : h_end + 1]
     body_lines: list[OcrLine] = []
     totals_lines: list[OcrLine] = []
     footer_lines: list[OcrLine] = []
 
-    mode = "header"
-    for ln in sorted_lines:
+    mode = "medicine_body"
+    for ln in sorted_lines[h_end + 1 :]:
         txt = ln.text.strip()
         if not txt:
             continue
-        if is_table_header_line(txt) and mode in ("header", "table_header"):
+        if mode == "medicine_body" and is_table_header_line(txt):
+            # Repeated table header on continuation pages — keep in table_header, not as fake medicine row.
             table_header_lines.append(ln)
-            mode = "medicine_body"
             continue
         if mode == "medicine_body" and FOOTER_RE.search(txt):
             footer_lines.append(ln)
@@ -66,9 +122,7 @@ def detect_layout_regions(ocr_result: OcrPageResult) -> list[LayoutRegion]:
             totals_lines.append(ln)
             mode = "totals"
             continue
-        if mode == "header":
-            header_lines.append(ln)
-        elif mode == "medicine_body":
+        if mode == "medicine_body":
             body_lines.append(ln)
         elif mode == "totals":
             totals_lines.append(ln)

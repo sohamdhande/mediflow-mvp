@@ -92,8 +92,8 @@ def _assign_word_to_band(word: OcrWord, bands: list[tuple[int, int, str]]) -> st
     return None
 
 
-def _is_new_row_start(line: OcrLine, bands: list[tuple[int, int, str]]) -> int | None:
-    """Detect whether an OCR line starts a new medicine record (explicit serial number at left)."""
+def _is_new_row_start(line: OcrLine, bands: list[tuple[int, int, str]], table_left: int = 0) -> int | None:
+    """Detect whether an OCR line starts a new medicine record (explicit serial number at table left)."""
     if not line.words:
         return None
     first = line.words[0]
@@ -105,7 +105,8 @@ def _is_new_row_start(line: OcrLine, bands: list[tuple[int, int, str]]) -> int |
         if band_key in ("row_number", None) or first.bbox[0] < (bands[0][1] + 40):
             return int(m.group(1))
     else:
-        if first.bbox[0] < 160:
+        limit = max(160, table_left + 120)
+        if first.bbox[0] < limit:
             return int(m.group(1))
     return None
 
@@ -179,6 +180,7 @@ def extract_table_rows_from_ocr(
         return []
 
     bands = detect_column_bands(header_region.lines) if header_region else []
+    table_left = header_region.bbox[0] if header_region else 0
     blocks: list[tuple[int | None, list[OcrLine]]] = []
     current_serial: int | None = None
     current_block: list[OcrLine] = []
@@ -187,7 +189,7 @@ def extract_table_rows_from_ocr(
         txt = ln.text.strip()
         if not txt or NON_ITEM_LINE_RE.search(txt):
             continue
-        serial = _is_new_row_start(ln, bands)
+        serial = _is_new_row_start(ln, bands, table_left=table_left)
         if serial is not None:
             if current_block:
                 blocks.append((current_serial, current_block))
@@ -215,3 +217,4 @@ def extract_table_rows_from_ocr(
         )
         rows.append(row)
     return rows
+

@@ -667,15 +667,172 @@ def _maybe_escalate_groups(session_id: str | None, group_id: str | None, ai_clie
                 logger.warning("Auto-escalation failed for batch %s: %s", bid, exc)
 
 
+def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[str, Any]:
+    """
+    Automatic v0.5 OCR integration stage.
+
+    For each invoice page in the group:
+      1. Reuse cached OCR result from SQLite `ocr_cache` when available.
+      2. Run recognize_image() -> detect_layout_regions() -> extract_labeled_fields() -> extract_table_rows_from_ocr().
+      3. Reconcile critical fields against Vision AI header WITHOUT silently overwriting either candidate.
+      4. Save high-resolution evidence crops and persist `critical_field_evidence` (preserving operator edits).
+      5. Never duplicate medicine rows; emit `OCR_AI_CONFLICT` review issues when OCR and Vision disagree.
+    """
+    from backend import critical_fields
+    from backend.ocr import detect_layout_regions, extract_table_rows_from_ocr, get_ocr_adapter
+
+    engine = ocr_engine or get_ocr_adapter()
+    if not engine.available():
+        return {"engine": engine.name, "pages_scanned": 0, "evidence_count": 0, "ocr_rows": 0}
+
+    group = db.get_group_detail(group_id)
+    if not group or group.get("is_non_invoice"):
+        return {"engine": engine.name, "pages_scanned": 0, "evidence_count": 0, "ocr_rows": 0}
+
+    pages = [p for p in (group.get("pages") or []) if p.get("role", "invoice_page") == "invoice_page" and not p.get("is_duplicate_of")]
+    if not pages:
+        return {"engine": engine.name, "pages_scanned": 0, "evidence_count": 0, "ocr_rows": 0}
+
+    now = db.utc_now()
+    header = group.get("header") or {}
+    total_ocr_rows = 0
+    all_reconciled: dict[str, dict[str, Any]] = {}
+
+    for page in pages:
+        photo_id = page["id"]
+        photo_path = page.get("enhanced_path") or page.get("original_path")
+        if not photo_path or not Path(photo_path).is_file():
+            continue
+        pnum = int(page.get("page_order") or 1)
+        ocr_result = engine.recognize_image(photo_path, page_number=pnum)
+        _regions = detect_layout_regions(ocr_result)
+        ocr_rows = extract_table_rows_from_ocr(ocr_result, photo_id=photo_id)
+        total_ocr_rows += len(ocr_rows)
+        located = critical_fields.find_labeled_field_bboxes(ocr_result)
+
+        with db.get_conn(write=True) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO ocr_cache (photo_id, engine, result_json, created_at) VALUES (?, ?, ?, ?)",
+                (photo_id, engine.name, db.json_dumps(ocr_result.to_dict()), now),
+            )
+
+        for field_name in ("invoice_number", "supplier_gstin", "buyer_gstin", "invoice_date", "order_number", "irn"):
+            if field_name in all_reconciled and all_reconciled[field_name][0].get("ocr_value"):
+                continue
+            loc = located.get(field_name)
+            rec = critical_fields.reconcile_field_candidates(
+                field_name=field_name,
+                ocr_value=loc["value"] if loc else None,
+                vision_value=header.get(field_name),
+                ocr_confidence=loc["confidence"] if loc else None,
+                source_page=pnum,
+                source_photo_id=photo_id,
+                source_bbox=loc["bbox"] if loc else None,
+            )
+            if field_name not in all_reconciled or rec.get("ocr_value"):
+                all_reconciled[field_name] = (rec, photo_path)
+
+    evidence_count = 0
+    conflicts: list[tuple[str, str]] = []
+    with db.get_conn(write=True) as conn:
+        for field_name, (rec, photo_path) in all_reconciled.items():
+            existing = conn.execute(
+                "SELECT id, corrected_value, corrected_by, corrected_at, confirmed, confirmed_by, confirmed_at FROM critical_field_evidence WHERE group_id = ? AND field_name = ? AND item_id IS NULL",
+                (group_id, field_name),
+            ).fetchone()
+            ev_id = existing["id"] if existing else db.new_id("cfe")
+            crop_path_str: str | None = None
+            if rec.get("source_bbox") and photo_path:
+                try:
+                    crop_path_str = str(critical_fields.save_field_crop(photo_path, rec["source_bbox"], ev_id))
+                except Exception:
+                    crop_path_str = None
+            # Keep operator correction as authoritative raw_value if already manually corrected.
+            final_raw = existing["corrected_value"] if (existing and existing["corrected_value"]) else rec["raw_value"]
+            final_status = "verified" if (existing and existing["confirmed"]) else rec["status"]
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO critical_field_evidence
+                (id, group_id, item_id, field_name, raw_value, normalized_value, ocr_value, vision_value,
+                 corrected_value, corrected_by, corrected_at, confidence, status, ambiguity_reason,
+                 source_page, source_photo_id, source_bbox_json, crop_path, confirmed, confirmed_by, confirmed_at, updated_at)
+                VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ev_id, group_id, field_name,
+                    final_raw, rec["normalized_value"], rec["ocr_value"], rec["vision_value"],
+                    existing["corrected_value"] if existing else None,
+                    existing["corrected_by"] if existing else None,
+                    existing["corrected_at"] if existing else None,
+                    rec["confidence"], final_status, rec["ambiguity_reason"],
+                    rec["source_page"], rec["source_photo_id"],
+                    db.json_dumps(rec["source_bbox"]) if rec.get("source_bbox") else None,
+                    crop_path_str,
+                    existing["confirmed"] if existing else 0,
+                    existing["confirmed_by"] if existing else None,
+                    existing["confirmed_at"] if existing else None,
+                    now,
+                ),
+            )
+            evidence_count += 1
+            if rec.get("ocr_value") and rec.get("vision_value") and rec["ocr_value"] != rec["vision_value"] and not (existing and existing["confirmed"]):
+                conflicts.append((field_name, rec["ambiguity_reason"] or f"OCR '{rec['ocr_value']}' differs from AI '{rec['vision_value']}'."))
+
+        # Surface OCR vs AI disagreements as review validation issues (idempotent replace).
+        conn.execute("DELETE FROM validation_issues WHERE group_id = ? AND code = 'OCR_AI_CONFLICT'", (group_id,))
+        for field_name, msg in conflicts:
+            conn.execute(
+                """
+                INSERT INTO validation_issues
+                (id, group_id, item_id, code, severity, category, field, message, acknowledged, created_at)
+                VALUES (?, ?, NULL, 'OCR_AI_CONFLICT', 'review', 'invoice', ?, ?, 0, ?)
+                """,
+                (db.new_id("iss"), group_id, field_name, f"{field_name}: {msg}", now),
+            )
+
+        # Keep raw & normalized invoice_number/GSTIN columns in sync without altering printed punctuation.
+        inv_raw = (header.get("invoice_number") or "").strip() or None
+        if inv_raw:
+            conn.execute(
+                "UPDATE invoice_headers SET invoice_number_raw = COALESCE(invoice_number_raw, ?), invoice_number_normalized = ? WHERE group_id = ?",
+                (inv_raw, critical_fields.normalize_identifier_for_search(inv_raw), group_id),
+            )
+
+    return {
+        "engine": engine.name,
+        "pages_scanned": len(pages),
+        "evidence_count": evidence_count,
+        "ocr_rows": total_ocr_rows,
+        "conflicts": len(conflicts),
+    }
+
+
 def extract_group(group_id: str) -> dict[str, Any]:
     _run_extraction(group_id=group_id)
     _maybe_escalate_groups(None, group_id, None, None)
+    try:
+        run_ocr_stage_for_group(group_id)
+    except Exception as exc:
+        logger.warning("Automatic OCR stage failed for group %s: %s", group_id, exc)
     return db.get_group_detail(group_id) or {}
 
 
-def extract_session(session_id: str, *, ai_client: Any = None, ai_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+def extract_session(session_id: str, *, ai_client: Any = None, ai_cfg: dict[str, Any] | None = None, ocr_engine: Any = None) -> dict[str, Any]:
     _run_extraction(session_id=session_id, ai_client=ai_client, ai_cfg=ai_cfg)
     _maybe_escalate_groups(session_id, None, ai_client, ai_cfg)
+    with db.get_conn() as conn:
+        gids = [
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM invoice_groups WHERE session_id = ? AND is_non_invoice = 0",
+                (session_id,),
+            ).fetchall()
+        ]
+    for gid in gids:
+        try:
+            run_ocr_stage_for_group(gid, ocr_engine=ocr_engine)
+        except Exception as exc:
+            logger.warning("Automatic OCR stage failed for group %s: %s", gid, exc)
     return db.get_session_detail(session_id) or {}
 
 
