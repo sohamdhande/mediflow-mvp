@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import shutil
 import subprocess
@@ -22,6 +23,7 @@ def _score(image: Image.Image, binary: str) -> tuple[int, int]:
     result = subprocess.run(
         [binary, "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv"],
         input=data.getvalue(), capture_output=True, check=True, timeout=10,
+        env={**os.environ, "OMP_THREAD_LIMIT": "1"},
     )
     words = []
     for line in result.stdout.decode("utf-8", errors="replace").splitlines()[1:]:
@@ -41,14 +43,17 @@ def reading_rotation(image: Image.Image) -> tuple[int, str | None]:
         return 0, "Auto-rotation unavailable. Check page direction."
     sample = ImageOps.grayscale(image)
     sample.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-    try:
-        upright = _score(sample, binary)
-        if upright[1] >= 8 and upright[0] >= 80:
-            return 0, None
-        scores = {0: upright}
-        for angle in (90, 270, 180):
-            scores[angle] = _score(sample.rotate(angle, expand=True), binary)
-    except (OSError, subprocess.SubprocessError, ValueError):
+    scores = {}
+    for angle in (0, 90, 270, 180):
+        try:
+            scores[angle] = _score(sample.rotate(angle, expand=True) if angle else sample, binary)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            # A timeout on a sideways view must not discard a successful reading.
+            continue
+        score, hits = scores[angle]
+        if hits >= 8 and score >= 80 and (angle == 0 or hits >= 14) and all(score > other * 1.6 for a, (other, _) in scores.items() if a != angle):
+            return (angle, f"Rotated {angle}° counterclockwise using local text recognition") if angle else (0, None)
+    if len(scores) < 2:
         return 0, "Auto-rotation unavailable. Check page direction."
     best, second = sorted(scores, key=scores.get, reverse=True)[:2]
     score, hits = scores[best]

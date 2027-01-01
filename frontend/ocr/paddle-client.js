@@ -213,7 +213,7 @@ async function initialize({ onProgress, signal }) {
   }
 }
 
-export async function runLocalOcrOnQueue(files, { onPageProgress, signal } = {}) {
+export async function runLocalOcrOnQueue(files, { onPageProgress, signal, photos = [] } = {}) {
   const status = await getInstalledStatus();
   if (!status.installed) {
     return null;
@@ -231,9 +231,18 @@ export async function runLocalOcrOnQueue(files, { onPageProgress, signal } = {})
 
     // Isolate per-page failures so one bad page falls back to server OCR without discarding other pages.
     try {
-      const arrayBuf = await file.arrayBuffer();
+      // Use the same upright pixels as Vision, while retaining the uploaded original.
+      const photo = photos[i];
+      const enhanced = photo?.preprocess_notes?.some(note => /^(Rotated|Deskewed)/.test(note));
+      let input = file;
+      if (enhanced) {
+        const response = await fetch(photo.enhanced_url, {signal: signal || AbortSignal.timeout(30000)});
+        if (!response.ok) continue;
+        input = await response.blob();
+      }
+      const arrayBuf = await input.arrayBuffer();
       const imageSha256 = await sha256Hex(arrayBuf);
-      const prepared = await prepareBitmapForOcr(new Blob([arrayBuf], { type: file.type || 'image/jpeg' }));
+      const prepared = await prepareBitmapForOcr(new Blob([arrayBuf], { type: input.type || 'image/jpeg' }));
 
       lastInitStage = 'page ' + uploadOrder;
       const rawResult = await callWorker(
@@ -261,6 +270,7 @@ export async function runLocalOcrOnQueue(files, { onPageProgress, signal } = {})
         detModelName: MODEL_ASSETS[0].name,
         recModelName: MODEL_ASSETS[1].name,
       });
+      if (enhanced) result.variant = "enhanced";
       if (result.lines.length) results.push(result);
     } catch (pageErr) {
       if (!workerReady) {

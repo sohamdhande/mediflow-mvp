@@ -186,19 +186,75 @@ def _cleanup_expired_sessions(now: float) -> None:
         _sessions.pop(sid, None)
 
 
+def _persist_session(sid: str, data: dict[str, Any]) -> None:
+    try:
+        from backend import db
+        with db.get_conn() as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS auth_sessions (
+                    sid TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    last_seen REAL NOT NULL,
+                    expires_at REAL NOT NULL
+                )"""
+            )
+            conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ? OR (? - last_seen) >= ?", (data["created_at"], data["created_at"], SESSION_IDLE_TTL))
+            conn.execute(
+                "INSERT OR REPLACE INTO auth_sessions (sid, username, name, role, created_at, last_seen, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (sid, data["username"], data["name"], data["role"], data["created_at"], data["last_seen"], data["expires_at"]),
+            )
+    except Exception:
+        pass
+
+
+def _load_persisted_session(sid: str) -> dict[str, Any] | None:
+    try:
+        from backend import db
+        with db.get_conn() as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS auth_sessions (
+                    sid TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    last_seen REAL NOT NULL,
+                    expires_at REAL NOT NULL
+                )"""
+            )
+            row = conn.execute("SELECT username, name, role, created_at, last_seen, expires_at FROM auth_sessions WHERE sid = ?", (sid,)).fetchone()
+            return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def _delete_persisted_session(sid: str) -> None:
+    try:
+        from backend import db
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM auth_sessions WHERE sid = ?", (sid,))
+    except Exception:
+        pass
+
+
 def create_session(user: dict[str, str]) -> str:
     now = time.time()
     sid = secrets.token_urlsafe(32)
+    data = {
+        "username": user["username"],
+        "name": user["name"],
+        "role": user["role"],
+        "created_at": now,
+        "last_seen": now,
+        "expires_at": now + SESSION_ABSOLUTE_TTL,
+    }
     with _lock:
         _cleanup_expired_sessions(now)
-        _sessions[sid] = {
-            "username": user["username"],
-            "name": user["name"],
-            "role": user["role"],
-            "created_at": now,
-            "last_seen": now,
-            "expires_at": now + SESSION_ABSOLUTE_TTL,
-        }
+        _sessions[sid] = data
+    _persist_session(sid, data)
     return sid
 
 
@@ -209,17 +265,24 @@ def get_session(request: Request) -> dict[str, str] | None:
     now = time.time()
     with _lock:
         data = _sessions.get(sid)
+    if not data:
+        data = _load_persisted_session(sid)
         if not data:
             return None
-        if now >= data["expires_at"] or (now - data["last_seen"]) >= SESSION_IDLE_TTL:
+        with _lock:
+            _sessions[sid] = data
+    if now >= data["expires_at"] or (now - data["last_seen"]) >= SESSION_IDLE_TTL:
+        with _lock:
             _sessions.pop(sid, None)
-            return None
+        _delete_persisted_session(sid)
+        return None
+    with _lock:
         data["last_seen"] = now
-        return {
-            "username": data["username"],
-            "name": data["name"],
-            "role": data["role"],
-        }
+    return {
+        "username": data["username"],
+        "name": data["name"],
+        "role": data["role"],
+    }
 
 
 def destroy_session(request: Request) -> None:
@@ -228,6 +291,7 @@ def destroy_session(request: Request) -> None:
         return
     with _lock:
         _sessions.pop(sid, None)
+    _delete_persisted_session(sid)
 
 
 def cookie_is_secure(request: Request) -> bool:

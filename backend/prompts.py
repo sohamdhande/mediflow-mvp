@@ -29,7 +29,7 @@ Each page object must contain:
 - invoice_date: exact printed invoice date, or null.
 - buyer_name: exact printed bill-to customer/buyer name, or null.
 - buyer_gstin: 15-character buyer GSTIN if printed, or null.
-- order_number: PO/order number if printed, or null.
+- order_number: printed PO/order number only. Never use a cheque, delivery or SAP invoice number.
 - irn: IRN hash if printed, or null.
 - page_number: printed page number (e.g. 1 from "Page 1/2" or "Page 1 of 3"), or null.
 - total_pages: printed total pages (e.g. 2 from "Page 1/2" or 3 from "Page 1 of 3"), or null.
@@ -100,6 +100,23 @@ Strict extraction rules:
     - "PTR" / "PRICE T.P." / "T.P." / "Trade Price" -> ptr
     - "PRICE S.P." / "S.P." / "Billing Rate" -> billing_rate
     - "PTS" -> pts (leave null when no PTS column is printed; do NOT copy ptr into pts).
+24. NEVER copy DISC % into paid_quantity / invoice_quantity. Keep SALE QTY and DISC % strictly separate.
+    Read the SALE QTY immediately before gross VALUE. Cross-check SALE QTY × PRICE S.P. against VALUE,
+    then VALUE minus DISC AMOUNT against the NET VALUE on that serial. Re-read the row if they disagree.
+    The TOTAL line can show gross VALUE, DISC AMOUNT and net taxable value. Only the last is taxable_total.
+25. Read the printed customer PO number or customer PO reference, not its date, cheque, delivery or SAP number.
+    For a combined "Doc. No/Date" field, split only a complete trailing date from the document number.
+    Preserve all internal slashes and partial numeric suffixes. Ignore "Party Doc. No/Date" and "Internal Document No.".
+26. A Discount column with monetary amounts only has NO discount_percent. Leave it null on every row.
+    When the last monetary columns are Taxable Value followed by CGST and SGST, copy Taxable Value to net_amount.
+    Do not calculate a tax-inclusive item total. Only use a tax-inclusive item total if printed separately.
+    When Invoice Total is followed by Rounding Off and Net Amount, use final Net Amount as invoice_total.
+27. Keep Trade Price/Unit in ptr and billing_rate when that price times quantity equals the pre-discount row value.
+    Keep PTS in pts. Never substitute PTS for PTR. Where Rate/PTS is shown, use pts and billing_rate.
+    For stacked Product Code & Description, capture the standalone code printed below each wrapped name.
+28. Read only the top sheet. Use supplier PAN to distinguish multiple printed GSTINs. Read all 15 characters including the check digit.
+    A totals-only page without products is normal. Set doc_type to totals, printed_row_count to 0 and items to [].
+    Do not generate a warning solely because a totals page has no medicines.
 
 Return compact JSON only. Always include header, items, source_page and row_number.
 Omit unavailable optional fields instead of repeating nulls. Use arrays for warnings.
@@ -138,7 +155,7 @@ Before transcribing, count the distinct numbered product starts visible on this 
 Use this for printed_row_count. If the serial column is unclear, return null. Never infer it from the output array.
 Use printed row_number for each item, including on continuation pages. Do not restart numbering.
 doc_type must be invoice_header, medicine_table, continuation, totals, signature_footer, terms,
-delivery_doc, unrelated or unknown. Use printed page and total numbers or null.
+delivery_doc, unrelated or unknown. Use separate integers for page_number and total_pages or null. For "1/2" return page_number 1 and total_pages 2.
 Only transcribe the seller as supplier, never the buyer. Never infer identifiers from other pages.
 For unrelated documents and delivery documents without invoice rows use an empty items array.
 If medicine rows are visible use an invoice document type. Use source_page 1 for this single image.

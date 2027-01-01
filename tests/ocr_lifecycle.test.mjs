@@ -19,7 +19,7 @@ async function load(name, globals, imports) {
   return module.namespace;
 }
 
-async function client() {
+async function client(overrides = {}) {
   const workers = [];
   class Worker {
     listeners = {};
@@ -31,15 +31,15 @@ async function client() {
   }
   const api = await load('paddle-client.js', {
     Worker, crypto, URL, OffscreenCanvas: class {}, createImageBitmap(){},
-    setTimeout: cb => setTimeout(cb, 30), clearTimeout,
+    setTimeout: cb => setTimeout(cb, 30), clearTimeout, Blob, AbortSignal, ...overrides,
   }, {
     './model-manifest.js': {MODEL_MANIFEST:{}, ORT_WASM_PATHS:'/', MODEL_ASSETS:[{},{}]},
     './model-store.js': {
       getInstalledStatus: async () => ({installed:true}), recordLastInit: async () => {},
       loadModelBlobs: async () => ({detBytes:new ArrayBuffer(8),recBytes:new ArrayBuffer(8)}),
-      verifyStoredModels(){}, downloadAndInstallModels(){}, deleteInstalledModels(){}, sha256Hex(){},
+      verifyStoredModels(){}, downloadAndInstallModels(){}, deleteInstalledModels(){}, sha256Hex: bytes => new TextDecoder().decode(bytes),
     },
-    './paddle-engine.js': {normalizePaddleResult(){}},
+    './paddle-engine.js': {normalizePaddleResult: r => ({...r,lines:r.rawResult.items})},
   });
   return {api,workers};
 }
@@ -105,4 +105,29 @@ test('failed second download never replaces the stored pair, success uses one tr
   assert.equal(commits.length,1);
   assert.deepEqual(commits[0].map(r=>r.id || r.key), ['det','rec','manifest']);
   assert.deepEqual(events.filter(p=>p.percent===100).map(p=>p.phase), ['installed']);
+});
+
+
+test('rotated pages send the prepared image and keep original page numbering', async () => {
+  const requests = [];
+  const {api,workers} = await client({
+    createImageBitmap: async () => ({width:600,height:400}),
+    fetch: async url => { requests.push(url); return new Response('upright'); },
+  });
+  const pending = api.runLocalOcrOnQueue([new Blob(['sideways']), new Blob(['original'])], {
+    photos: [{preprocess_notes:['Rotated 90°'],enhanced_url:'/prepared'}, {preprocess_notes:[]}],
+  });
+  await new Promise(setImmediate);
+  workers[0].respond({ok:true});
+  for (let page = 1; page <= 2; page++) {
+    await new Promise(setImmediate);
+    workers[0].respond({ok:true,result:{items:[{text:'Sample'}]}});
+  }
+  const results = await pending;
+  assert.deepEqual(requests, ['/prepared']);
+  assert.equal(results[0].variant, 'enhanced');
+  assert.equal(results[0].imageSha256, 'upright');
+  assert.equal(results[1].variant, undefined);
+  assert.equal(results[1].imageSha256, 'original');
+  assert.equal(results[1].uploadOrder, 2);
 });

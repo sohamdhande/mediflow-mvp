@@ -72,6 +72,7 @@ class StructuredMedicineRow:
     bbox: list[int] | None = None
     ocr_confidence: float = 0.0
     warnings: list[str] = field(default_factory=list)
+    name_fragment: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -124,6 +125,8 @@ class OcrPageResult:
     words: list[OcrWord] = field(default_factory=list)
     lines: list[OcrLine] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+
+    image_variant: str = "original"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -252,7 +252,7 @@ def generate_and_store_export(
     safe_inv = re.sub(r"[^a-zA-Z0-9_-]", "_", str(inv_no))[:60]
     export_id = db.new_id("exp")
     suffix = "_exact.csv" if file_format == "import" else ".xlsx" if is_excel else ".csv"
-    filename = f"{safe_inv}_MediVision{suffix}"
+    filename = f"{safe_inv}_MediFlow{suffix}"
     file_path = config.EXPORTS_DIR / f"{export_id}_{filename}"
     file_path.write_bytes(content)
 

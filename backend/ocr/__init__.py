@@ -31,3 +31,4 @@ __all__ = [
     "extract_table_rows_from_ocr",
     "get_ocr_adapter",
 ]
+

@@ -334,3 +334,56 @@ def test_missing_ptr_marks_row_for_review_instead_of_verified():
     assert sum(1 for i in issues if i["code"] == "MISSING_PTR") == 7
     assert all(it["row_status"] == "review" for it in items)
 
+
+def test_discount_percent_as_quantity_is_blocked_as_error():
+    items = _macleods_clean_items()
+    bad_qtys = ["80", "54", "30", "10", "28", "16", "67"]
+    discs = ["80", "54", "54", "9", "28", "16", "67"]
+    for it, q, d in zip(items, bad_qtys, discs):
+        it["paid_quantity"] = q
+        it["invoice_quantity"] = q
+        it["discount_percent"] = d
+    items[-1]["net_amount"] = "13395.72"
+    status, issues, _ = validate_group(
+        group={"is_non_invoice": False, "grouping_confidence": 0.99},
+        header={
+            "supplier_name": "MACLEODS PHARMACEUTICALS LTD",
+            "supplier_gstin": "27AAACM4100C1Z9",
+            "invoice_number": "261402128415",
+            "invoice_date": "30/12/2026",
+            "buyer_name": "SARASWATI MEDICAL",
+            "taxable_total": "13395.72",
+        },
+        pages=[{"id": "p1", "role": "invoice_page", "page_order": 1, "printed_page_number": 1, "printed_total_pages": 1}],
+        batches=[{"batch_index": 0, "status": "succeeded", "page_numbers": [1]}],
+        items=items,
+    )
+    assert status == "error"
+    qty_errors = [i for i in issues if i["code"] == "QTY_IS_DISCOUNT_PERCENT"]
+    assert len(qty_errors) == 5
+    assert "SUBTOTAL_IN_MEDICINE_ROW" in {i["code"] for i in issues}
+    for idx in (0, 1, 4, 5, 6):
+        assert items[idx]["row_status"] == "error"
+
+
+def test_po_number_and_cheque_number_are_extracted_separately():
+    from backend.ocr.base import OcrLine, OcrPageResult
+    from backend.ocr.field_extractor import extract_labeled_fields
+
+    ocr = OcrPageResult(
+        engine="paddleocr-js",
+        page_number=1,
+        width=1000,
+        height=1400,
+        orig_width=1000,
+        orig_height=1400,
+        full_text="",
+        lines=[
+            OcrLine(text="PO NO.: 2515", bbox=[20, 40, 300, 70], orig_bbox=[20, 40, 300, 70], confidence=0.98),
+            OcrLine(text="CHEQUE NO.: 086150", bbox=[20, 80, 350, 110], orig_bbox=[20, 80, 350, 110], confidence=0.99),
+        ],
+    )
+    fields = extract_labeled_fields(ocr)
+    assert fields["order_number"]["value"] == "2515"
+    assert fields["cheque_number"]["value"] == "086150"
+

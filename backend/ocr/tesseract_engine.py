@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -39,6 +40,7 @@ class TesseractOcrEngine(OcrEngine):
             input=buf.getvalue(),
             capture_output=True,
             timeout=timeout,
+            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
             check=True,
         )
         return res.stdout.decode("utf-8", errors="replace").splitlines()[1:]

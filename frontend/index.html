@@ -111,6 +111,7 @@
                 <div class="ocr-progress-text" id="ocrProgressText" role="status">0%</div>
               </div>
               <div class="ocr-error" id="ocrEngineError" role="alert" hidden></div>
+              <details id="ocrSettings" open><summary>Device OCR settings</summary>
               <div class="ocr-meta-grid" id="ocrEngineMeta" hidden>
                 <div><span class="ocr-meta-k">Model</span><span class="ocr-meta-v" id="ocrMetaVersion">—</span></div>
                 <div><span class="ocr-meta-k">Language</span><span class="ocr-meta-v" id="ocrMetaLang">—</span></div>
@@ -126,6 +127,7 @@
                 <button class="button button-secondary button-sm" id="ocrReinstallBtn" type="button" hidden>Reinstall</button>
                 <button class="text-button danger-text" id="ocrDeleteBtn" type="button" hidden>Delete models</button>
               </div>
+              </details>
             </div>
             <div class="notice notice-neutral" role="alert" id="storageNotice" hidden>Temporary storage. Scans and exports can disappear after a restart. Use sample data only.</div>
             <div class="notice notice-neutral" id="apiNotice" hidden>
@@ -155,11 +157,11 @@
           <div class="groups-grid" id="groupsGrid"></div>
         </section>
 
-        <!-- SELECTED INVOICE GROUP REVIEW -->
+        <!-- SELECTED INVOICE REVIEW -->
         <section class="review-section" id="reviewSection" hidden>
           <div class="section-heading">
             <div>
-              <div class="eyebrow">INVOICE GROUP REVIEW</div>
+              <div class="eyebrow">INVOICE REVIEW</div>
               <h2 id="reviewGroupTitle">Invoice details</h2>
               <p id="reviewGroupMeta"></p>
             </div>
@@ -172,6 +174,10 @@
 
           <div class="card batch-strip" id="batchStrip" hidden></div>
 
+          <div class="card warning-card" id="warningsCard" hidden>
+            <h3>Needs attention</h3>
+            <div id="warningList"></div>
+          </div>
           <div class="review-split">
             <!-- Left: Source photo viewer -->
             <div class="card photo-viewer-card">
@@ -201,22 +207,18 @@
 
             <!-- Right: Header + Validation -->
             <div class="review-right-col">
-              <div class="card invoice-meta-card">
+              <details class="card invoice-meta-card" id="headerPanel">
+                <summary>Invoice details and totals</summary>
                 <div class="card-title-row">
-                  <div><h3>Invoice header</h3><p>Edit values and save to re-run validation.</p></div>
+                  <p>Save edits to recheck this invoice.</p>
                   <button class="text-button" id="discardHeader" type="button" hidden>Discard</button><button class="button button-secondary button-sm" id="saveHeaderBtn" type="button">Save header</button>
                 </div>
                 <div class="form-grid" id="headerFields"></div>
-              </div>
-
-              <div class="card warning-card" id="warningsCard" hidden>
-                <div class="card-title-row"><h3>Validation & warnings</h3><span class="muted small">Acknowledge reviewed warnings</span></div>
-                <div id="warningList"></div>
-              </div>
+              </details>
 
               <div class="card evidence-card" id="evidenceCard">
                 <div class="card-title-row">
-                  <div><h3>Critical field verification</h3><p>Compare local OCR vs AI on exact printed separators.</p></div>
+                  <div><h3>Printed details</h3><p>Compare the readings with your photo.</p></div>
                   <button class="button button-secondary button-sm" id="verifyEvidenceBtn" type="button">Verify with OCR</button>
                 </div>
                 <div id="ocrCoverage" class="muted small" role="status"></div>
@@ -227,13 +229,13 @@
 
           <div class="card items-card">
             <div class="card-title-row items-heading">
-              <div><h3>Medicine items</h3><p>Every row tracks its exact source page, status, and batch.</p></div>
+              <div><h3>Medicine items</h3><p>Check sale quantities, batches, expiry dates and net amounts.</p></div>
               <button class="button button-secondary button-sm" id="addItemBtn" type="button">＋ Add item</button>
             </div>
             <div class="table-wrap">
               <table class="review-table">
                 <thead>
-                  <tr><th>Page</th><th>Status</th><th>Medicine / code</th><th>Pack</th><th>Batch</th><th>Expiry</th><th>Printed qty</th><th>Paid</th><th>Bonus</th><th>MRP</th><th>PTR</th><th>Net amt</th><th></th></tr>
+                  <tr><th>Page</th><th>Status</th><th>Medicine / code</th><th>Pack</th><th>Batch</th><th>Expiry</th><th>Printed qty</th><th>Paid</th><th>Bonus</th><th>MRP</th><th>PTR</th><th>Billing rate</th><th>Discount %</th><th>Net amt</th><th></th></tr>
                 </thead>
                 <tbody id="itemRows"></tbody>
               </table>

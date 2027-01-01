@@ -138,3 +138,27 @@ test('policy failure retries the current build while leaving the stored models i
   assert.equal(elements.ocrEngineError.hidden,true);
   assert.equal(run('paddleVersion'),versions[1]);
 });
+
+test('mobile review groups repeated checks, labels quantities and offers the OCR alternative', async () => {
+  const {run,elements} = ui();
+  await run(`(async()=>{
+    apiFetch=async()=>({evidence:[
+      {field_name:'order_number',ocr_value:'2515',vision_value:'086150',raw_value:'086150',status:'review'},
+      {field_name:'buyer_gstin',status:'review',raw_value:'buyer',vision_value:'buyer'}
+    ]});
+    openSession({id:'scan',photo_count:1,groups:[{id:'A',header:{order_number:'086150'},status:'error',
+      items:[{id:'row',row_status:'error',paid_quantity:'80',discount_percent:'80',net_amount:'2053.08'}],
+      issues:['a','b'].map(id=>({id,code:'QTY_IS_DISCOUNT_PERCENT',category:'quantity',item_id:'row',
+        severity:'error',requires_correction:true,message:'Check sale quantity'}))}]});
+    await loadGroupEvidence('A');
+  })()`);
+  assert.equal(elements.groupsGrid.hidden,true);
+  assert.equal(elements.issueCountTag.textContent,'1 area to check');
+  assert.match(elements.warningList.innerHTML,/Medicine rows · 2 checks/);
+  assert.doesNotMatch(elements.warningList.innerHTML,/data-ack-issue/);
+  assert.match(elements.itemRows.innerHTML,/data-label="Paid qty">80/);
+  assert.match(elements.itemRows.innerHTML,/data-label="Discount %">80/);
+  assert.match(elements.evidenceList.innerHTML,/data-ocr-value="2515"/);
+  assert.match(elements.evidenceList.innerHTML,/Other readings \(1\)/);
+  assert.equal(elements.approveGroupBtn.disabled,true);
+});

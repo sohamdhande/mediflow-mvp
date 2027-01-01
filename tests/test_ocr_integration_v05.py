@@ -164,3 +164,4 @@ def test_multiline_mankind_style_table_header_detected():
     assert "table_header" in region_types
     assert "medicine_body" in region_types
     assert "totals" in region_types
+

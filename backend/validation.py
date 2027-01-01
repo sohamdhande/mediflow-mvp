@@ -6,7 +6,7 @@ from typing import Any
 
 from backend.critical_fields import parse_date_preserve_raw, validate_gstin_checksum
 from backend.dedup import flag_duplicate_items
-from backend.grouping import detect_missing_pages, norm_gstin, norm_invoice_no
+from backend.grouping import detect_missing_pages, norm_invoice_no
 
 GSTIN_RE = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
 MONEY_TOLERANCE = Decimal("0.02")
@@ -156,7 +156,7 @@ def validate_group(
                 code="MISSING_PAGES",
                 severity="error",
                 category="completeness",
-                message=f"Missing invoice page(s): {', '.join(str(p) for p in missing_pages)}. Invoice appears incomplete — confirm or upload missing pages before exporting.",
+                message=f"Missing invoice page(s): {', '.join(str(p) for p in missing_pages)}. Scan all invoice pages together before approval.",
             )
         )
 
@@ -199,15 +199,18 @@ def validate_group(
                                  message=f"Page {page.get('page_order')} appeared to contain medicine rows but none were extracted."))
 
     issues.extend(_invalid_numbers(header, HEADER_AMOUNTS, "Invoice"))
-    if items and not pending_batches and not failed_batches and to_decimal(header.get("invoice_total")) is None:
-        issues.append(_issue(code="MISSING_INVOICE_TOTAL", severity="review", category="financial",
+    if items and not missing_pages and not pending_batches and not failed_batches and not header.get("invoice_total"):
+        priced = any(to_decimal(it.get(key)) is not None for it in items
+                     for key in ("net_amount", "billing_rate", "taxable_value", "mrp", "ptr"))
+        issues.append(_issue(code="MISSING_PAYABLE" if priced else "MISSING_INVOICE_TOTAL",
+                             severity="review", category="financial",
                              field="invoice_total", message="No readable invoice total. Verify the final page and totals."))
 
     # --- Invoice identity checks ---
     if not (header.get("supplier_name") or "").strip():
         issues.append(_issue(code="MISSING_SUPPLIER", severity="error", category="invoice", field="supplier_name", message="Supplier name is missing."))
 
-    sup_gstin = norm_gstin(header.get("supplier_gstin"))
+    sup_gstin = (header.get("supplier_gstin") or "").strip()
     if not sup_gstin:
         issues.append(_issue(code="MISSING_SUPPLIER_GSTIN", severity="review", category="invoice", field="supplier_gstin", message="Supplier GSTIN was not detected."))
     else:
@@ -215,7 +218,7 @@ def validate_group(
         if not ok:
             issues.append(_issue(code="INVALID_SUPPLIER_GSTIN", severity="error", category="invoice", field="supplier_gstin", message=f"Supplier GSTIN '{header.get('supplier_gstin')}' is invalid: {err_msg}"))
 
-    buy_gstin = norm_gstin(header.get("buyer_gstin"))
+    buy_gstin = (header.get("buyer_gstin") or "").strip()
     if buy_gstin:
         ok, err_msg = validate_gstin_checksum(buy_gstin)
         if not ok:
@@ -296,8 +299,6 @@ def validate_group(
     sum_net = Decimal("0")
     sum_net_count = 0
     sum_taxable = Decimal("0")
-    sum_discount = Decimal("0")
-    sum_discount_count = 0
     sum_cgst = Decimal("0")
     sum_sgst = Decimal("0")
     sum_igst = Decimal("0")
@@ -391,6 +392,56 @@ def validate_group(
         inv_qty = to_decimal(item.get("invoice_quantity"))
         paid_qty = to_decimal(item.get("paid_quantity"))
         bonus_qty = to_decimal(item.get("bonus_quantity"))
+        disc_pct = to_decimal(item.get("discount_percent"))
+        effective_qty = paid_qty if paid_qty is not None else inv_qty
+        # A sale quantity may legitimately equal a percentage. Require independent
+        # arithmetic evidence. PTR is a trade price, not necessarily the billed rate.
+        rate = to_decimal(item.get("billing_rate"))
+        ptr, ceiling = to_decimal(item.get("ptr")), to_decimal(item.get("mrp"))
+        if (rate and rate > 0 and effective_qty and effective_qty > 1 and ptr == rate * effective_qty
+                and ceiling and 0 < ceiling < ptr):
+            item_issues.append(_issue(
+                code="PTR_IS_LINE_TOTAL", severity="error", category="financial",
+                field="ptr", item_id=item["id"],
+                message=f"{label} · PTR {ptr} exceeds MRP and equals the full line value. Enter the printed unit price.",
+            ))
+        discount = to_decimal(item.get("discount_amount"))
+        net = to_decimal(item.get("net_amount"))
+        if rate is not None and rate > 0 and effective_qty is not None and effective_qty > 0 and (
+            disc_pct is not None or discount is not None
+        ):
+            gross = rate * effective_qty
+            expected_discount = gross * disc_pct / 100 if disc_pct is not None else discount
+            expected = gross - expected_discount
+            tax = sum((to_decimal(item.get(t + "_amount")) or Decimal(0)) for t in ("cgst", "sgst", "igst"))
+            rate_tax = sum((to_decimal(item.get(t + "_rate")) or Decimal(0)) for t in ("cgst", "sgst", "igst"))
+            possible = (expected, expected + tax, expected * (1 + rate_tax / 100))
+            wrong_discount = discount is not None and abs(discount - expected_discount) > MONEY_TOLERANCE
+            wrong_net = net is not None and all(abs(net - v) > MONEY_TOLERANCE for v in possible)
+            if wrong_discount or wrong_net:
+                copied = effective_qty == disc_pct
+                field = ("paid_quantity" if paid_qty is not None else "invoice_quantity") if copied else (
+                    "discount_amount" if wrong_discount else "net_amount")
+                hint = "Quantity matches the discount percentage. Check SALE QTY." if copied else (
+                    "Check discount and net value on the same printed row.")
+                item_issues.append(_issue(
+                    code="QTY_IS_DISCOUNT_PERCENT" if copied else "DISCOUNT_ROW_MISMATCH",
+                    severity="error", category="quantity" if copied else "financial",
+                    item_id=item["id"], field=field,
+                    message=f"{label} · {hint} {effective_qty} × {rate} less {expected_discount:.2f} gives {expected:.2f} before tax.",
+                ))
+        if (net is not None and effective_qty is not None and effective_qty > 0
+                and (mrp := to_decimal(item.get("mrp"))) is not None and mrp > 0
+                and net > mrp * effective_qty + MONEY_TOLERANCE and not any(
+                    i["code"] in ("QTY_IS_DISCOUNT_PERCENT", "DISCOUNT_ROW_MISMATCH") for i in item_issues)):
+            item_issues.append(_issue(code="NET_EXCEEDS_MRP", severity="error", category="financial",
+                                      field="net_amount", item_id=item["id"],
+                                      message=f"{label} · Net amount {net} exceeds {effective_qty} × MRP {mrp}. Check row alignment."))
+        if net is None and item.get("net_amount") in (None, "") and "item.net_amount" in (export_mapping or {}).values() and (
+            rate is not None or item.get("taxable_value")
+        ):
+            item_issues.append(_issue(code="MISSING_LINE_NET", severity="error", category="financial",
+                                      item_id=item["id"], field="net_amount", message=f"{label} would export a blank net amount."))
         if inv_qty is not None and paid_qty is not None and bonus_qty is not None:
             if abs((paid_qty + bonus_qty) - inv_qty) > Decimal("0.001"):
                 item_issues.append(
@@ -451,6 +502,8 @@ def validate_group(
             if sample_matches_net:
                 tax_base = net_amt
 
+        if taxable is not None and discount is not None and net_amt is not None and abs(taxable - discount - net_amt) <= MONEY_TOLERANCE:
+            tax_base = net_amt
         if tax_base is not None:
             for tax in ("cgst", "sgst", "igst"):
                 rate = to_decimal(item.get(f"{tax}_rate"))
@@ -468,12 +521,8 @@ def validate_group(
         if net_amt is not None:
             sum_net += net_amt
             sum_net_count += 1
-        if taxable is not None:
-            sum_taxable += taxable
-        disc_amt = to_decimal(item.get("discount_amount"))
-        if disc_amt is not None:
-            sum_discount += disc_amt
-            sum_discount_count += 1
+        if tax_base is not None:
+            sum_taxable += tax_base
         sum_cgst += cgst_amt
         sum_sgst += sgst_amt
         sum_igst += igst_amt
@@ -512,35 +561,44 @@ def validate_group(
     if len(items) >= 2:
         row_nets = [to_decimal(it.get("net_amount")) for it in items]
         last_net = row_nets[-1]
-        if last_net is not None and taxable_header is not None and abs(last_net - taxable_header) <= Decimal("0.05"):
+        if (last_net is not None and last_net > 0 and taxable_header is not None
+                and any(n is not None and n > 0 for n in row_nets[:-1])
+                and abs(last_net - taxable_header) <= MONEY_TOLERANCE):
             issues.append(_issue(
                 code="SUBTOTAL_IN_MEDICINE_ROW", severity="error", category="financial",
                 item_id=items[-1]["id"], field="net_amount",
                 message=f"{items[-1].get('item_name') or 'Last row'} net amount ({last_net:.2f}) matches the page/invoice subtotal ({taxable_header:.2f}). Table amounts appear shifted.",
             ))
-        # Check if row i's net_amount matches row i-1's expected discounted amount (row shifted UP by 1).
-        def _expected_row_pre_tax(it: dict[str, Any]) -> Decimal | None:
-            qty = to_decimal(it.get("paid_quantity")) or to_decimal(it.get("invoice_quantity"))
-            rate = to_decimal(it.get("billing_rate")) or to_decimal(it.get("ptr")) or to_decimal(it.get("purchase_rate"))
+        # Restrict comparisons to neighbouring rows on the same page.
+        def expected_net(it):
+            qty = to_decimal(it.get("paid_quantity"))
+            if qty is None:
+                qty = to_decimal(it.get("invoice_quantity"))
+            rate = to_decimal(it.get("billing_rate"))
             if qty is None or rate is None:
                 return None
-            disc_pct = to_decimal(it.get("discount_percent")) or Decimal("0")
-            return qty * rate * (Decimal("1") - disc_pct / Decimal("100"))
+            discount = to_decimal(it.get("discount_amount"))
+            if discount is None:
+                discount = qty * rate * (to_decimal(it.get("discount_percent")) or Decimal(0)) / 100
+            return qty * rate - discount
 
-        shifted_hits = 0
-        for i in range(len(items) - 1):
-            exp_next = _expected_row_pre_tax(items[i + 1])
-            net_cur = row_nets[i]
-            exp_cur = _expected_row_pre_tax(items[i])
-            if exp_next is not None and net_cur is not None and exp_cur is not None:
-                if abs(net_cur - exp_next) <= Decimal("1.00") and abs(net_cur - exp_cur) > Decimal("5.00"):
-                    shifted_hits += 1
-        if shifted_hits >= 2:
-            issues.append(_issue(
-                code="SHIFTED_ROW_AMOUNTS", severity="error", category="financial",
-                field="net_amount",
-                message=f"Detected {shifted_hits} row(s) whose net amount matches the NEXT medicine's calculated amount. Table columns are shifted — re-extract before approving.",
-            ))
+        expected_rows = list(map(expected_net, items))
+        for direction in (-1, 1):
+            shifted = []
+            for i, net in enumerate(row_nets):
+                j = i + direction
+                if not 0 <= j < len(items) or items[i].get("source_page") != items[j].get("source_page"):
+                    continue
+                if (net is not None and expected_rows[j] is not None and expected_rows[i] is not None
+                        and abs(net - expected_rows[j]) <= MONEY_TOLERANCE
+                        and abs(net - expected_rows[i]) > MONEY_TOLERANCE):
+                    shifted.append(items[i])
+            if len(shifted) >= 2:
+                for row in shifted:
+                    row["row_status"] = "error"
+                issues.append(_issue(code="SHIFTED_ROW_AMOUNTS", severity="error", category="financial",
+                                     field="net_amount", item_id=shifted[0]["id"],
+                                     message=f"{len(shifted)} net amounts match adjacent rows. Check the printed row alignment."))
 
     # --- Supplier-agnostic price ratio outlier check (e.g. catches 199.10 vs 190.10 when S.P./T.P. is 0.90) ---
     if len(items) >= 3:
@@ -574,12 +632,6 @@ def validate_group(
         item_key = "taxable_value" if field == "taxable" else f"{field}_amount"
         if amount is not None and items and all(to_decimal(row.get(item_key)) is not None for row in items):
             matches = abs(amount - total) <= MONEY_TOLERANCE
-            # Many pharma bills (e.g. Macleods) store gross VALUE in taxable_value and trade discount
-            # in discount_amount, so net taxable base = SUM(VALUE) - SUM(DISC AMOUNT) == SUM(NET VALUE).
-            if not matches and field == "taxable" and sum_discount_count == len(items):
-                net_after_discount = total - sum_discount
-                if abs(amount - net_after_discount) <= MONEY_TOLERANCE:
-                    matches = True
             if not matches:
                 issues.append(_issue(code=f"{field.upper()}_TOTAL_MISMATCH", severity="review",
                                      category="financial", field=key,
@@ -589,6 +641,9 @@ def validate_group(
     cgst_hdr = to_decimal(header.get("cgst_total")) or Decimal("0")
     sgst_hdr = to_decimal(header.get("sgst_total")) or Decimal("0")
     igst_hdr = to_decimal(header.get("igst_total")) or Decimal("0")
+    if abs(round_off) > 1 and round_off in (cgst_hdr, sgst_hdr, igst_hdr):
+        issues.append(_issue(code="INVALID_ROUND_OFF", severity="error", category="financial", field="round_off",
+                             message="Round off duplicates a tax total. Check the printed adjustment."))
     if inv_total is not None and items and sum_net_count != len(items):
         issues.append(_issue(code="INCOMPLETE_NET_TOTAL", severity="review", category="financial",
                              field="invoice_total",
@@ -599,6 +654,14 @@ def validate_group(
         tolerance = MONEY_TOLERANCE if header.get("round_off") else Decimal("0.50")
         matches_inclusive = abs(expected_inclusive - inv_total) <= tolerance
         matches_plus_tax = abs(expected_plus_footer_tax - inv_total) <= tolerance
+        # When a printed taxable base and GST agree with the rows, accepting
+        # both conventions would allow GST to be omitted or counted twice.
+        footer_tax = cgst_hdr + sgst_hdr + igst_hdr
+        if taxable_header is not None and footer_tax > tolerance:
+            if abs(sum_net - taxable_header) <= MONEY_TOLERANCE:
+                matches_inclusive = False
+            elif abs(sum_net - taxable_header - footer_tax) <= MONEY_TOLERANCE:
+                matches_plus_tax = False
         if not matches_inclusive and not matches_plus_tax:
             issues.append(
                 _issue(
@@ -606,9 +669,14 @@ def validate_group(
                     severity="review",
                     category="financial",
                     field="invoice_total",
-                    message=f"Sum of item net amounts ({sum_net:.2f}) + round off ({round_off:.2f}) = {expected_inclusive:.2f} (or with footer GST: {expected_plus_footer_tax:.2f}), printed invoice total is {inv_total:.2f}. Check supplier discount/TDS/freight conventions.",
+                    message=f"Invoice total {inv_total:.2f} does not reconcile with row net {sum_net:.2f}, GST {footer_tax:.2f} and round off {round_off:.2f}. Check the final page.",
                 )
             )
+
+    # Include findings made after the row loop and never downgrade a row error.
+    for issue in issues:
+        if issue.get("item_id") and issue["severity"] == "error":
+            item_by_id[issue["item_id"]]["row_status"] = "error"
 
     if pending_batches and not failed_batches:
         status = "pending"

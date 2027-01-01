@@ -14,7 +14,9 @@ from backend.grouping import group_photos_by_identity, norm_gstin, norm_invoice_
 from backend.preprocess import compute_sha256, image_file_to_data_url, preprocess_and_store
 from backend.prompts import IDENTITY_SYSTEM_PROMPT, MEDICINE_EXTRACTION_SYSTEM_PROMPT, SINGLE_PAGE_SYSTEM_PROMPT
 from backend.schemas import IdentityBatchResponse, MedicineBatchResponse, SinglePageResponse
-from backend.validation import to_decimal, validate_group
+from backend.validation import HEADER_AMOUNTS, to_decimal, validate_group
+from backend.review_policy import CORRECTION_REQUIRED
+from backend.ocr.discount_table import verify_discount_page
 
 NON_ITEM_DOC_TYPES = {"signature_footer", "terms", "delivery_doc", "unrelated"}
 
@@ -260,6 +262,19 @@ def _read_page(photo: dict[str, Any], client: Any, cfg: dict[str, Any]) -> dict[
         ],
         schema_cls=SinglePageResponse, stage_label=f"invoice photo {photo['upload_order']}",
     )
+    verify_discount_page(parsed, photo["enhanced_path"], meta)
+    # Keep the raw provider JSON for audit and reuse the same header on resume.
+    from backend.ocr.field_extractor import extract_labeled_fields, reconcile_page_header
+    from backend.ocr.table_extractor import reconcile_trade_prices
+    local = _load_client_ocr_result(photo["id"], 1)
+    if local:
+        changed = reconcile_page_header(parsed.header, extract_labeled_fields(local))
+        if (parsed.page_number and parsed.total_pages and parsed.page_number < parsed.total_pages
+                and any(line.text.lower().strip() in ("carry forward", "carried forward") for line in local.lines)):
+            parsed.header.invoice_total = None
+            changed = True
+        if reconcile_trade_prices(parsed.items, local) or changed:
+            meta["normalized_page"] = parsed.model_dump()
     identity = parsed.identity().model_dump()
     if parsed.printed_row_count is not None:
         identity["printed_row_count"] = parsed.printed_row_count
@@ -283,7 +298,7 @@ def _apply_page_reads(conn: Any, gid: str, reads: dict[str, Any], photos: dict[s
             continue
         page_number, = db.json_loads(batch["page_numbers_json"])
         meta = reads[pid]
-        parsed = SinglePageResponse.model_validate(meta["raw_json"])
+        parsed = SinglePageResponse.model_validate(meta.get("normalized_page") or meta.get("checked_page") or meta["raw_json"])
         for row in parsed.items:
             row.source_page = page_number
         photo = {"id": pid, "identity_json": db.json_dumps(photos[pid]["identity"])}
@@ -720,7 +735,7 @@ def _load_client_ocr_result(photo_id: str, page_number: int) -> Any | None:
 
     with db.get_conn() as conn:
         row = conn.execute(
-            """SELECT c.engine, c.result_json, p.width, p.height FROM ocr_cache c JOIN uploaded_photos p ON p.id=c.photo_id
+            """SELECT c.engine, c.result_json, p.width, p.height, p.enhanced_path FROM ocr_cache c JOIN uploaded_photos p ON p.id=c.photo_id
                WHERE c.photo_id = ? AND c.engine = 'paddleocr-js'""",
             (photo_id,),
         ).fetchone()
@@ -733,7 +748,16 @@ def _load_client_ocr_result(photo_id: str, page_number: int) -> Any | None:
     height = int(data.get("height") or 0)
     orig_width = int(data.get("orig_width") or width)
     orig_height = int(data.get("orig_height") or height)
-    if width <= 0 or height <= 0 or (orig_width, orig_height) != (row["width"], row["height"]):
+    size = row["width"], row["height"]
+    enhanced = data.get("variant") == "enhanced"
+    if enhanced:
+        from PIL import Image
+        try:
+            with Image.open(row["enhanced_path"]) as source:
+                size = source.size
+        except (OSError, TypeError):
+            return None
+    if width <= 0 or height <= 0 or (orig_width, orig_height) != size:
         return None
 
     lines: list[OcrLine] = []
@@ -780,6 +804,7 @@ def _load_client_ocr_result(photo_id: str, page_number: int) -> Any | None:
         return None
     return OcrPageResult(
         engine="paddleocr-js",
+        image_variant="enhanced" if enhanced else "original",
         page_number=page_number,
         width=width,
         height=height,
@@ -833,8 +858,8 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
     Automatic v0.6 OCR integration stage.
 
     Priority per page:
-      1. Valid client-side on-device `paddleocr-js` result persisted in `ocr_cache` (bypasses server Tesseract!).
-      2. Server OCR fallback (`ocr_engine` or configured `get_ocr_adapter()`, e.g., Tesseract).
+      1. Valid on-device `paddleocr-js` results with readable text and header labels.
+      2. Server OCR fallback for missing or weak readings, retaining the stronger result.
 
     Never returns early if server OCR is unavailable when client OCR results exist.
     Reconciles both critical header fields AND reconstructed medicine rows against Vision AI
@@ -868,30 +893,43 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
         photo_path = page.get("enhanced_path") or page.get("original_path")
         pnum = int(page.get("page_order") or 1)
 
-        # 1. Prefer persisted on-device PaddleOCR result (bypasses server Tesseract!).
-        ocr_result = _load_client_ocr_result(photo_id, pnum)
-        if ocr_result is not None:
-            # Client coordinates follow the EXIF-corrected original, before
-            # optional Tesseract rotation of the enhanced copy.
-            photo_path = page["original_path"]
-            engines_used[photo_id] = "paddleocr-js"
-            bypassed_server_ocr += 1
-        else:
-            # 2. Fall back to server OCR adapter (e.g. Tesseract) only when client OCR is missing/invalid.
+        local = _load_client_ocr_result(photo_id, pnum)
+        ocr_result = local
+        # Retry weak readings on the oriented copy. A server failure must not
+        # discard a useful local result or change the crop coordinate system.
+        def quality(result):
+            good = [line for line in result.lines if line.text.strip() and line.confidence >= .6]
+            return len(critical_fields.find_labeled_field_bboxes(result)), len(good)
+
+        fields, good_lines = quality(local) if local else (0, 0)
+        if local is None or (max(page["width"], page["height"]) >= 800 and (good_lines < 5 or fields < 2)):
             if not server_engine_loaded:
                 server_engine = get_ocr_adapter()
                 server_engine_loaded = True
-            if not server_engine or not server_engine.available() or not photo_path or not Path(photo_path).is_file():
-                continue
-            ocr_result = server_engine.recognize_image(photo_path, page_number=pnum)
-            if not any(line.text.strip() for line in ocr_result.lines):
-                continue
-            engines_used[photo_id] = server_engine.name
-            with db.get_conn(write=True) as conn:
-                conn.execute(
-                    "INSERT OR REPLACE INTO ocr_cache (photo_id, engine, result_json, created_at) VALUES (?, ?, ?, ?)",
-                    (photo_id, server_engine.name, db.json_dumps(ocr_result.to_dict()), now),
-                )
+            if server_engine and server_engine.available() and photo_path and Path(photo_path).is_file():
+                try:
+                    candidate = server_engine.recognize_image(photo_path, page_number=pnum)
+                except Exception:
+                    if local is None:
+                        raise
+                    logger.warning("Supplementary OCR unavailable for page %d", pnum)
+                    candidate = None
+                if candidate and any(line.text.strip() for line in candidate.lines) and (
+                    local is None or quality(candidate) > (fields, good_lines)
+                ):
+                    ocr_result = candidate
+                    with db.get_conn(write=True) as conn:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO ocr_cache (photo_id, engine, result_json, created_at) VALUES (?, ?, ?, ?)",
+                            (photo_id, server_engine.name, db.json_dumps(candidate.to_dict()), now),
+                        )
+        if ocr_result is None:
+            continue
+        if ocr_result is local:
+            if local.image_variant == "original":
+                photo_path = page["original_path"]
+            bypassed_server_ocr += 1
+        engines_used[photo_id] = "paddleocr-js" if ocr_result is local else server_engine.name
 
         pages_scanned += 1
         ocr_rows = extract_table_rows_from_ocr(ocr_result, photo_id=photo_id)
@@ -911,7 +949,7 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
                     try:
                         from PIL import Image as _PILImage
                         if ocr_result.engine == "paddleocr-js":
-                            tw, th = page["width"], page["height"]
+                            tw, th = ocr_result.orig_width, ocr_result.orig_height
                         else:
                             with _PILImage.open(photo_path) as _im:
                                 tw, th = _im.size
@@ -946,14 +984,17 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
             continue
         matched = _match_ocr_row(orow, vision_items, used_items)
         if matched is None:
-            if orow.item_name_raw and orow.ocr_confidence >= 0.45:
+            raw_name = (orow.item_name_raw or "").strip()
+            raw_batch = (orow.batch_number_raw or "").strip()
+            # Skip garbled multi-row Tesseract blobs (e.g. 6 merged rows with 4+ batch tokens).
+            if len(raw_name) > 90 or len(raw_batch.split()) > 3:
+                continue
+            if raw_name and orow.ocr_confidence >= 0.45:
                 extra_candidates.append(
-                    (int(orow.source_page or 1), f"Page {orow.source_page}: OCR detected '{orow.item_name_raw}' (batch: {orow.batch_number_raw or '—'}) not matched to an AI row. Review before adding.")
+                    (int(orow.source_page or 1), f"Page {orow.source_page}: OCR detected '{raw_name}' (batch: {raw_batch or '—'}) not matched to an AI row. Review before adding.")
                 )
             continue
         used_items.add(matched["id"])
-        if matched.get("manually_edited"):
-            continue
         for ocr_attr, vis_key, label in (
             ("item_name_raw", "item_name", "item_name"),
             ("invoice_quantity_raw", "invoice_quantity", "invoice_quantity"),
@@ -967,8 +1008,18 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
         ):
             o_val = (getattr(orow, ocr_attr, None) or "").strip()
             v_val = str(matched.get(vis_key) or "").strip()
+            if label == "item_name" and orow.name_fragment and o_val and v_val:
+                # Cell-only rows may wrap or contain a neighbouring pack/HSN.
+                # Compare the complete first word only, never infer a full name.
+                o_val, v_val = o_val.split()[0], v_val.split()[0]
+            # A merged band such as "08/2028 0.00 249.50" is not a competing price.
+            if label in {"invoice_quantity", "paid_quantity", "bonus_quantity", "mrp", "ptr", "net_amount"}:
+                if to_decimal(o_val) is None or "%" in o_val:
+                    continue
             if o_val and v_val and not _ocr_equal(label, o_val, v_val):
-                row_conflicts.append((matched["id"], label, f"OCR '{o_val}' differs from AI '{v_val}' on row p.{orow.source_page}."))
+                item_label = matched.get("item_name") or f"Row {orow.row_number}"
+                row_conflicts.append((matched["id"], label,
+                                      f"{item_label} (p.{orow.source_page}) · OCR '{o_val}' differs from the current value '{v_val}'."))
 
     evidence_count = 0
     conflicts: list[tuple[str, str]] = []
@@ -1026,7 +1077,16 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
             )
             evidence_count += 1
             if rec.get("ocr_value") and rec.get("vision_value") and rec["ocr_value"] != rec["vision_value"] and not (existing and existing["confirmed"]):
-                conflicts.append((field_name, rec["ambiguity_reason"] or f"OCR '{rec['ocr_value']}' differs from AI '{rec['vision_value']}'."))
+                # Do not block approval with OCR_AI_CONFLICT when Tesseract produced a checksum-invalid GSTIN
+                # while Vision's GSTIN passed Indian GSTIN mod-36 checksum verification.
+                skip_invalid_gstin_noise = False
+                if field_name in ("supplier_gstin", "buyer_gstin"):
+                    ocr_ok, _ = critical_fields.validate_gstin_checksum(rec["ocr_value"])
+                    vis_ok, _ = critical_fields.validate_gstin_checksum(rec["vision_value"])
+                    if vis_ok and not ocr_ok:
+                        skip_invalid_gstin_noise = True
+                if not skip_invalid_gstin_noise:
+                    conflicts.append((field_name, rec["ambiguity_reason"] or f"OCR '{rec['ocr_value']}' differs from AI '{rec['vision_value']}'."))
 
         # A missing engine or incomplete scan must not erase earlier findings.
         if pages_scanned == len(pages):
@@ -1073,7 +1133,8 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
         if pages_scanned:
             changed = bool(conflicts or row_conflicts or extra_candidates)
             conn.execute("""UPDATE invoice_groups SET updated_at=?,
-                         status=CASE WHEN ? THEN 'review' ELSE status END WHERE id=?""", (now, changed, group_id))
+                         status=CASE WHEN ? THEN ? ELSE status END WHERE id=?""",
+                         (now, changed, open_issue_status(conn, group_id), group_id))
         # Keep raw & normalized invoice_number/GSTIN columns in sync without altering printed punctuation.
         inv_raw = (header.get("invoice_number") or "").strip() or None
         if inv_raw:
@@ -1169,10 +1230,23 @@ def _extract_batch(job: dict[str, Any], client: Any, cfg: dict[str, Any]) -> tup
             }
         )
 
-    return call_json_completion(
+    parsed, meta = call_json_completion(
         client, cfg, system_prompt=MEDICINE_EXTRACTION_SYSTEM_PROMPT, user_content=user_content,
         schema_cls=MedicineBatchResponse, stage_label=f"group {group_id} batch {batch_id}",
     )
+    if len(active_pairs) == 1:
+        verify_discount_page(parsed, active_pairs[0][1]["enhanced_path"], meta)
+    else:
+        # Keep the invoice-wide header separate from page subtotals. Each
+        # subset shares only its own rows with the provider response model.
+        for number, photo in active_pairs:
+            subset = [item for item in parsed.items if item.source_page == number]
+            page = parsed.model_copy(update={"items": subset, "header": parsed.header.model_copy()})
+            page_meta = {}
+            verify_discount_page(page, photo["enhanced_path"], page_meta)
+            if page_meta.get("checked_page"):
+                meta.setdefault("checked_photos", []).append(photo["id"])
+    return parsed, meta
 
 
 def _save_batch(conn: Any, job: dict[str, Any], parsed: MedicineBatchResponse, meta: dict[str, Any]) -> None:
@@ -1182,6 +1256,13 @@ def _save_batch(conn: Any, job: dict[str, Any], parsed: MedicineBatchResponse, m
     default_page = active_pairs[0][0]
     now = db.utc_now()
 
+    checked_ids = [active_pairs[0][1]["id"]] if meta.get("checked_page") else meta.get("checked_photos", [])
+    for photo_id in checked_ids:
+        record = conn.execute("SELECT preprocess_notes_json FROM uploaded_photos WHERE id=?", (photo_id,)).fetchone()
+        notes = db.json_loads(record[0], [])
+        note = "Sale quantities and net amounts cross-checked against the printed discount table."
+        if note not in notes:
+            conn.execute("UPDATE uploaded_photos SET preprocess_notes_json=? WHERE id=?", (db.json_dumps([*notes, note]), photo_id))
     # Persist batch warnings with their first photo, including zero-row responses.
     if parsed.warnings:
         photo = active_pairs[0][1]
@@ -1196,10 +1277,19 @@ def _save_batch(conn: Any, job: dict[str, Any], parsed: MedicineBatchResponse, m
     hrow = conn.execute("SELECT * FROM invoice_headers WHERE group_id = ?", (group_id,)).fetchone()
     current_header = dict(hrow) if hrow else {}
     extracted_header = parsed.header.model_dump()
+    # Only initial per-photo reads can supersede a page subtotal. A batch
+    # retry must never replace an operator's corrected header.
+    final_summary = (
+        isinstance(parsed, SinglePageResponse) and default_page > 1
+        and parsed.header.invoice_total and (
+            parsed.doc_type == "totals"
+            or (parsed.page_number and parsed.page_number == parsed.total_pages)
+        )
+    )
     updates: dict[str, Any] = {}
     for field in HEADER_FIELDS:
         new_val = extracted_header.get(field)
-        if new_val and not (current_header.get(field) or "").strip():
+        if new_val and ((final_summary and field in HEADER_AMOUNTS) or not (current_header.get(field) or "").strip()):
             updates[field] = new_val
     if updates:
         set_clause = ", ".join(f"{k} = ?" for k in updates) + ", updated_at = ?"
@@ -1263,6 +1353,12 @@ def recompute_group_validation(group_id: str) -> dict[str, Any] | None:
     with db.get_conn(write=True) as conn:
         _validate_in_conn(conn, group_id)
     return db.get_group_detail(group_id)
+
+
+def open_issue_status(conn, group_id):
+    row = conn.execute("""SELECT COUNT(*), MAX(severity='error') FROM validation_issues
+                          WHERE group_id=? AND acknowledged=0""", (group_id,)).fetchone()
+    return "error" if row[1] else "review" if row[0] else "verified"
 
 
 def _validate_in_conn(conn: Any, group_id: str) -> None:
@@ -1337,6 +1433,8 @@ def _validate_in_conn(conn: Any, group_id: str) -> None:
 
     # OCR results are produced separately and cannot be reconstructed by validate_group.
     conn.execute("DELETE FROM validation_issues WHERE group_id = ? AND code NOT LIKE 'OCR_%'", (group_id,))
+    conn.execute("""UPDATE validation_issues SET acknowledged=0, acknowledged_by=NULL, acknowledged_at=NULL
+                    WHERE group_id=? AND code='OCR_AI_CONFLICT' AND acknowledged=1""", (group_id,))
     if status == "verified" and conn.execute(
         "SELECT 1 FROM validation_issues WHERE group_id=? AND acknowledged=0", (group_id,)
     ).fetchone():
@@ -1345,6 +1443,8 @@ def _validate_in_conn(conn: Any, group_id: str) -> None:
     for iss in issues:
         ack_key = (iss["code"], iss.get("item_id"), iss["message"])
         previous_id, ack, ack_by, ack_at = prev_ack.pop(ack_key, (None, 0, None, None))
+        if iss["code"] in CORRECTION_REQUIRED:
+            ack, ack_by, ack_at = 0, None, None
         conn.execute(
             """
             INSERT INTO validation_issues
@@ -1373,6 +1473,8 @@ def _validate_in_conn(conn: Any, group_id: str) -> None:
             [(it["row_status"], int(it["is_duplicate_flag"]), it.get("duplicate_of_item_id"), it["id"]) for it in items],
         )
 
+    if status != "pending" and not group["is_non_invoice"]:
+        status = open_issue_status(conn, group_id)
     dup_warning = f"Duplicate invoice matches group {existing_match}" if existing_match else None
     conn.execute(
         """

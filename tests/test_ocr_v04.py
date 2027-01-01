@@ -167,3 +167,4 @@ def test_benchmark_cer_and_row_scoring():
     assert report["row_precision"] == 1.0
     assert report["row_recall"] == 1.0
     assert report["batch_exact_accuracy"] == 1.0
+

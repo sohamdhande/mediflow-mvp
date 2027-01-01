@@ -46,6 +46,7 @@ const FIELDS = [
   ['header.igst_total', 'Invoice · IGST total'],
   ['header.round_off', 'Invoice · Round off'],
   ['header.invoice_total', 'Invoice · Total invoice amount'],
+  ['item.row_number', 'Medicine · Printed serial'],
   ['item.material_code', 'Medicine · Material / item code'],
   ['item.item_name', 'Medicine · Item name'],
   ['item.hsn_code', 'Medicine · HSN code'],
@@ -491,6 +492,7 @@ function renderOcrStatus(status, errMsg = null) {
   const displayErr = policyBlocked
     ? `Browser policy blocked OCR runtime ${paddleVersion || 'unknown'}. Retry to check for an update, or skip device OCR for this scan.`
     : rawError;
+  $('ocrSettings').open = Boolean(displayErr || !status?.installed || status?.updateAvailable || status?.state === 'prediction_failed');
   errEl.hidden = !displayErr;
   if (retryInitBtn) retryInitBtn.textContent = policyBlocked ? 'Check for update and retry' : 'Retry initialization';
   if (displayErr) errEl.textContent = displayErr;
@@ -587,6 +589,7 @@ async function setupOcr(action) {
     location.reload();
     return;
   }
+  $('ocrSettings').open = true;
   setupController = new AbortController();
   const {signal} = setupController;
   $('ocrCancelBtn').disabled = !['install','retry'].includes(action);
@@ -698,22 +701,7 @@ async function uploadSession(autoProcess) {
   lockQueue(true);
   let report = '';
   try {
-    let results = null;
-    try {
-      const mod = $('useServerOcr').checked ? null : await loadPaddleModule();
-      if (mod && (await mod.getOcrEngineStatus()).installed) {
-        setBusy(true, 'Starting local OCR…');
-        results = await mod.runLocalOcrOnQueue(files, {
-          onPageProgress: ({current,total}) => setBusy(true, `Local OCR ${current}/${total}…`),
-        });
-        renderOcrStatus(await mod.getOcrEngineStatus());
-      }
-    } catch (err) {
-      report = isOcrPolicyError(err.message)
-        ? 'Browser policy blocked local OCR. '
-        : `Device OCR unavailable. ${err.message} `;
-      await refreshOcrStatus();
-    }
+    const skipLocal = $('useServerOcr').checked;
     setBusy(true, 'Uploading photos…');
     const form = new FormData();
     files.forEach((file, i) => form.append('files', file, file.name || `page-${i+1}.jpg`));
@@ -730,6 +718,23 @@ async function uploadSession(autoProcess) {
     state.photos = [];
     state.uploadSignature = null;
     openSession(fresh);
+    let results = null;
+    try {
+      const mod = skipLocal || fresh.groups.length ? null : await loadPaddleModule();
+      if (mod && (await mod.getOcrEngineStatus()).installed) {
+        setBusy(true, 'Starting local OCR…');
+        results = await mod.runLocalOcrOnQueue(files, {
+          photos: fresh.photos,
+          onPageProgress: ({current,total}) => setBusy(true, `Local OCR ${current}/${total}…`),
+        });
+        renderOcrStatus(await mod.getOcrEngineStatus());
+      }
+    } catch (err) {
+      report = isOcrPolicyError(err.message)
+        ? 'Browser policy blocked local OCR. '
+        : `Device OCR unavailable. ${err.message} `;
+      await refreshOcrStatus();
+    }
     let saved = 0;
     if (results?.length && !fresh.groups.length) {
       setBusy(true, 'Saving OCR results…');
@@ -792,7 +797,12 @@ function renderSessionDashboard() {
   const s = state.session;
   if (!s) return;
   $('sessionTitle').textContent = s.title || `Scan session ${s.id}`;
-  $('sessionMeta').textContent = `Status: ${s.status} · Created by ${s.created_by} · ${s.created_at}`;
+  const single = s.groups?.length === 1 && !s.groups[0].is_non_invoice;
+  const created = s.created_at ? new Date(s.created_at).toLocaleString() : '';
+  if (single) $('sessionTitle').textContent = `${s.photo_count} page${s.photo_count === 1 ? '' : 's'} scanned`;
+  $('sessionMeta').textContent = [created, s.created_by].filter(Boolean).join(' · ');
+  $('sessionKpis').hidden = single && !s.duplicate_uploads;
+  $('groupsGrid').hidden = single;
   const groups = s.groups || [];
   const busy = Boolean(state.processing || state.uploading);
   $('reclassifySessionBtn').hidden = busy || groups.length > 0 || s.status === 'classifying';
@@ -802,6 +812,8 @@ function renderSessionDashboard() {
   $('uploadOnlyBtn').disabled = $('extractBtn').disabled;
   $('reviewSection').inert = state.processing === s.id;
   $('extractAllPendingBtn').disabled = busy || !groups.some(g => g.batches?.some(b => ['pending', 'failed'].includes(b.status)));
+  $('extractAllPendingBtn').hidden = $('extractAllPendingBtn').disabled;
+  $('newGroupBtn').hidden = single && s.photo_count === 1;
   const invGroups = groups.filter((g) => !g.is_non_invoice);
   const failedBatches = groups.reduce((acc, g) => acc + (g.counts?.failed_batches || 0), 0);
 
@@ -867,17 +879,31 @@ function renderSelectedGroup() {
       (ocr.pages_scanned < ocr.total_pages ? ' Check unread pages manually.' : '')
     : 'No current OCR check for these pages.';
   $('reviewGroupTitle').textContent = h.supplier_name ? `${h.supplier_name}${h.invoice_number ? ' · ' + h.invoice_number : ''}` : g.label;
-  $('reviewGroupMeta').textContent = `${g.grouping_reason || ''} ${g.grouping_confidence != null ? `· Grouping confidence: ${Math.round(g.grouping_confidence * 100)}%` : ''}`;
+  const checkedPages = (g.pages || []).filter(p => p.preprocess_notes?.some(note => note.startsWith('Sale quantities'))).length;
+  $('reviewGroupMeta').textContent = [
+    h.invoice_date, h.invoice_total ? 'Invoice total ₹' + h.invoice_total : '',
+    checkedPages ? `Discount table checked on ${checkedPages} page${checkedPages === 1 ? '' : 's'}.` : ''
+  ].filter(Boolean).join(' · ');
   $('groupStatusTag').textContent = g.status;
   $('groupStatusTag').className = `tag ${statusTagClass(g.status)}`;
-  $('itemCountTag').textContent = `${(g.items || []).length} items`;
+  const itemCount = (g.items || []).length;
+  $('itemCountTag').textContent = `${itemCount} item${itemCount === 1 ? '' : 's'}`;
   const openIssues = (g.issues || []).filter((i) => !i.acknowledged);
-  $('issueCountTag').textContent = `${openIssues.length} open issues`;
+  const groups = new Map();
+  for (const issue of openIssues) {
+    const topic = issue.code === 'MISSING_PAGES' ? 'Missing pages' :
+      issue.item_id || issue.category === 'quantity' ? 'Medicine rows' :
+      issue.category === 'financial' ? 'Invoice totals' :
+      issue.category === 'completeness' ? 'Page checks' : 'Invoice details';
+    if (!groups.has(topic)) groups.set(topic, []);
+    groups.get(topic).push(issue);
+  }
+  $('issueCountTag').textContent = groups.size ? `${groups.size} area${groups.size === 1 ? '' : 's'} to check` : 'No open checks';
   $('issueCountTag').className = `tag ${openIssues.some(i => i.severity === 'error') ? 'tag-red' : openIssues.length ? 'tag-amber' : 'tag-green'}`;
 
   // Batch status strip with retry buttons
   const batches = g.batches || [];
-  if (batches.length) {
+  if (batches.some(b => b.status !== 'succeeded')) {
     $('batchStrip').hidden = false;
     $('batchStrip').innerHTML = `<div class="batch-row"><span class="muted small"><strong>Extraction batches:</strong></span>${batches.map((b) => `
       <span class="batch-pill ${statusTagClass(b.status)}">
@@ -897,34 +923,44 @@ function renderSelectedGroup() {
     <div class="field"><label for="header-${key}">${escapeHtml(label)}</label><input id="header-${key}" data-header-field="${key}" value="${escapeHtml(h[key] ?? '')}" placeholder="Not detected"></div>
   `).join('');
 
-  // Validation issues
-  const issues = g.issues || [];
-  $('warningsCard').hidden = issues.length === 0;
-  $('warningList').innerHTML = issues.map((iss) => `
-    <div class="issue-row ${iss.severity} ${iss.acknowledged ? 'acked' : ''}">
-      <span class="tag ${iss.severity === 'error' ? 'tag-red' : 'tag-amber'}">${iss.severity}</span>
+  $('warningsCard').hidden = !openIssues.length;
+  const issueRow = iss => {
+    const conflict = iss.code === 'OCR_AI_CONFLICT';
+    const canEdit = !conflict && (iss.item_id || HEADER_FIELDS.some(([key]) => key === iss.field));
+    const blocking = iss.requires_correction || conflict;
+    return `<div class="issue-row ${iss.severity}">
+      <span class="tag ${blocking ? 'tag-red' : 'tag-amber'}">${blocking ? 'Fix' : 'Review'}</span>
       <span class="issue-msg">${escapeHtml(iss.message)}</span>
-      ${iss.item_id || HEADER_FIELDS.some(([field]) => field === iss.field) ? `<button type="button" class="row-edit" data-edit-issue="${iss.id}">Edit</button>` : ''}
-      ${iss.code === 'OCR_AI_CONFLICT' ? `<button type="button" class="button button-secondary button-sm" data-review-field="${escapeHtml(iss.field)}">Compare values</button>` : ['INVALID_NUMBER', 'EMPTY_EXPORT_QUANTITY'].includes(iss.code) ? '' : iss.acknowledged ? '<span class="muted small">Confirmed</span>' : `<button class="button button-secondary button-sm" data-ack-issue="${iss.id}" type="button">Confirm</button>`}
-    </div>
-  `).join('');
+      ${canEdit ? `<button type="button" class="row-edit" data-edit-issue="${iss.id}">Edit</button>` : ''}
+      ${iss.code === 'MISSING_PAGES' ? '<button type="button" class="row-edit" data-rescan>Rescan with more pages</button>' : ''}
+      ${conflict ? `<button type="button" class="button button-secondary button-sm" data-review-field="${escapeHtml(iss.field)}">Compare values</button>` :
+        blocking ? '' : `<button class="button button-secondary button-sm" data-ack-issue="${iss.id}" type="button">Confirm</button>`}
+    </div>`;
+  };
+  $('warningList').innerHTML = [...groups].map(([topic, issues]) => {
+    const body = issues.map(issueRow).join('');
+    if (issues.length === 1) return body;
+    return `<details class="review-topic"><summary>${topic} · ${issues.length} checks</summary>${body}</details>`;
+  }).join('');
 
   // Items table
   $('itemRows').innerHTML = (g.items || []).map((it) => `
     <tr class="${it.is_duplicate_flag ? 'row-dup' : ''}">
       <td><button class="page-chip-btn" data-view-photo="${it.source_photo_id || ''}" type="button">p.${it.source_page || '?'}</button></td>
-      <td><span class="tag ${statusTagClass(it.row_status)}">${it.row_status}</span>${it.is_duplicate_flag ? '<span class="tag tag-amber">dup?</span>' : ''}</td>
+      <td><span class="tag ${statusTagClass(it.row_status)}">${it.row_status === 'verified' ? 'Checks passed' : it.row_status}</span>${it.is_duplicate_flag ? '<span class="tag tag-amber">dup?</span>' : ''}</td>
       <td><div class="medicine-name">${escapeHtml(it.item_name || 'Unnamed')}</div><span class="sub-cell">${escapeHtml(it.material_code || 'No code')} · HSN ${escapeHtml(it.hsn_code || '—')}</span></td>
-      <td>${escapeHtml(it.pack || '—')}</td>
-      <td>${escapeHtml(it.batch_number || '—')}</td>
-      <td>${escapeHtml(it.expiry_date || '—')}</td>
-      <td>${escapeHtml(it.invoice_quantity ?? '—')}</td>
-      <td>${escapeHtml(it.paid_quantity ?? '—')}</td>
-      <td>${escapeHtml(it.bonus_quantity ?? '—')}</td>
-      <td>${escapeHtml(it.mrp ?? '—')}</td>
-      <td>${escapeHtml(it.ptr ?? '—')}</td>
-      <td>${escapeHtml(it.net_amount ?? '—')}</td>
-      <td><div class="row-actions"><button class="row-edit" data-edit-item="${it.id}" type="button">Edit</button><button class="row-delete" data-delete-item="${it.id}" type="button" title="Delete">×</button></div></td>
+      <td data-label="Pack">${escapeHtml(it.pack || '—')}</td>
+      <td data-label="Batch">${escapeHtml(it.batch_number || '—')}</td>
+      <td data-label="Expiry">${escapeHtml(it.expiry_date || '—')}</td>
+      <td data-label="Printed qty">${escapeHtml(it.invoice_quantity ?? '—')}</td>
+      <td data-label="Paid qty">${escapeHtml(it.paid_quantity ?? '—')}</td>
+      <td data-label="Bonus">${escapeHtml(it.bonus_quantity ?? '—')}</td>
+      <td data-label="MRP">${escapeHtml(it.mrp ?? '—')}</td>
+      <td data-label="PTR">${escapeHtml(it.ptr ?? '—')}</td>
+      <td data-label="Billing rate">${escapeHtml(it.billing_rate ?? '—')}</td>
+      <td data-label="Discount %">${escapeHtml(it.discount_percent ?? '—')}</td>
+      <td data-label="Net amount">${escapeHtml(it.net_amount ?? '—')}</td>
+      <td><div class="row-actions"><button class="row-edit" data-edit-item="${it.id}" type="button">Edit</button><button class="row-delete" data-delete-item="${it.id}" type="button" title="Delete" aria-label="Remove ${escapeHtml(it.item_name || 'medicine row')}">×</button></div></td>
     </tr>
   `).join('');
 
@@ -934,11 +970,12 @@ function renderSelectedGroup() {
 
   $('archiveLinks').innerHTML = (g.exports || []).map(ex =>
     `<a href="/api/exports/${ex.id}/download" download>${escapeHtml(ex.filename)} · ${escapeHtml(ex.created_at)}</a>`).join('');
-  const canExport = ['approved','exported'].includes(g.status) && !openIssues.length;
-  $('exportReadyText').textContent = canExport ? 'Approved and ready to export' : openIssues.length ? 'Correct or confirm each open issue against the photo before approval' : 'Review and approve before exporting';
-  $('exportBtn').disabled = !canExport;
-  $('approveGroupBtn').disabled = canExport || openIssues.length > 0 || g.is_non_invoice || !g.items?.length ||
+  const incomplete = g.is_non_invoice || !g.items?.length || g.missing_pages?.length ||
     g.status === 'cancelled' || batches.some(b => b.status !== 'succeeded');
+  const canExport = ['approved','exported'].includes(g.status) && !openIssues.length && !incomplete;
+  $('exportReadyText').textContent = canExport ? 'Approved and ready to export' : openIssues.length ? 'Resolve the checks above before approval' : 'Review and approve before exporting';
+  $('exportBtn').disabled = !canExport;
+  $('approveGroupBtn').disabled = Boolean(canExport || openIssues.length || incomplete);
   $('approveGroupBtn').textContent = canExport ? '✓ Approved' : '✓ Approve';
   guardDraft(g);
   loadGroupEvidence(g.id);
@@ -976,7 +1013,7 @@ async function loadGroupEvidence(groupId) {
       <div class="evidence-row ${escapeHtml(ev.status)}" data-field="${escapeHtml(ev.field_name)}" data-group="${groupId}" data-version="${escapeHtml(ev.id + ':' + ev.updated_at)}">
         <div class="evidence-top">
           <strong class="evidence-label">${escapeHtml(ev.field_name.replaceAll('_', ' '))}</strong>
-          <span class="tag ${statusTagClass(ev.status)}">${escapeHtml(ev.status)}</span>
+          <span class="tag ${statusTagClass(ev.status)}">${ev.confirmed ? 'Confirmed by operator' : ev.status === 'not_detected' ? 'Missing' : ev.status === 'verified' ? 'OCR matched' : !ev.ocr_value && ev.status !== 'error' ? 'AI only' : escapeHtml(ev.status)}</span>
         </div>
         <div class="evidence-value">${escapeHtml(ev.raw_value || '—')}</div>
         <div class="evidence-meta">
@@ -989,20 +1026,20 @@ async function loadGroupEvidence(groupId) {
           <button class="button button-secondary button-sm" data-edit-evidence="${escapeHtml(ev.field_name)}" data-current-val="${escapeHtml(ev.raw_value || '')}" type="button">Edit</button>
           ${!ev.confirmed && getSelectedGroup()?.header?.[ev.field_name] && getSelectedGroup().header[ev.field_name] !== ev.raw_value ?
             `<button class="button button-secondary button-sm" data-keep-evidence="${escapeHtml(ev.field_name)}" type="button">Keep header · ${escapeHtml(getSelectedGroup().header[ev.field_name])}</button>` : ''}
-          ${ev.confirmed ? '<span class="muted small">✓ Confirmed</span>' : !ev.raw_value ? '' : `<button class="button button-primary button-sm" data-confirm-evidence="${escapeHtml(ev.field_name)}" type="button">Use displayed value</button>`}
+          ${!ev.confirmed && ev.ocr_value && ev.ocr_value !== ev.raw_value ?
+            `<button class="button button-primary button-sm" data-edit-evidence="${escapeHtml(ev.field_name)}" data-ocr-value="${escapeHtml(ev.ocr_value)}" type="button">Use OCR · ${escapeHtml(ev.ocr_value)}</button>` : ''}
+          ${ev.confirmed ? '<span class="muted small">✓ Confirmed</span>' : !ev.raw_value || ev.status === 'error' ? '' : `<button class="button button-secondary button-sm" data-confirm-evidence="${escapeHtml(ev.field_name)}" type="button">${ev.ocr_value && ev.ocr_value !== ev.raw_value ? 'Keep ' + escapeHtml(ev.raw_value) : 'Use displayed value'}</button>`}
         </div>
       </div>
     `;
-    const openRows = rows.filter((ev) => !ev.confirmed && ev.status !== 'verified');
-    const verifiedRows = rows.filter((ev) => ev.confirmed || ev.status === 'verified');
-    let html = '';
-    if (openRows.length) {
-      html += openRows.map(renderRow).join('');
-    } else {
-      html += '<div class="muted small">✓ All critical fields are verified.</div>';
-    }
-    if (verifiedRows.length) {
-      html += `<details class="verified-details"><summary>✓ ${verifiedRows.length} verified field(s) — tap to inspect</summary><div class="evidence-list">${verifiedRows.map(renderRow).join('')}</div></details>`;
+    const conflicts = new Set((getSelectedGroup()?.issues || []).filter(issue =>
+      !issue.acknowledged && issue.code === 'OCR_AI_CONFLICT').map(issue => issue.field));
+    const openRows = rows.filter(ev => conflicts.has(ev.field_name) || ev.status === 'error' ||
+      (!ev.confirmed && ev.ocr_value && ev.vision_value && ev.ocr_value !== ev.vision_value));
+    const other = rows.filter(ev => !openRows.includes(ev));
+    let html = openRows.map(renderRow).join('');
+    if (other.length) {
+      html += `<details class="verified-details"><summary>Other readings (${other.length})</summary><div class="evidence-list">${other.map(renderRow).join('')}</div></details>`;
     }
     listEl.innerHTML = html;
   } catch (err) {
@@ -1440,11 +1477,36 @@ function wireEvents() {
     finally { $('headerFields').inert = false; }
   });
   $('warningList').addEventListener('click', async (e) => {
+    if (e.target.closest('[data-rescan]')) {
+      const g = getSelectedGroup();
+      if (!g || state.uploading || state.processing) return;
+      if (state.photos.length) return toast('Clear the current photo queue before preparing a new scan.');
+      if (state.headerDrafts.has(g.id)) return toast('Save or discard header edits first.');
+      lockQueue(true);
+      try {
+        const files = [];
+        for (const page of g.pages.filter(p => !p.is_duplicate_of && p.role === 'invoice_page')) {
+          const response = await fetch(page.original_url, {signal:AbortSignal.timeout(30000)});
+          if (!response.ok) throw Error('Unable to load the original page. Choose all photos again.');
+          const blob = await response.blob();
+          files.push(new File([blob], page.original_filename, {type:blob.type}));
+        }
+        if (state.selectedGroupId !== g.id) return;
+        lockQueue(false);
+        addPhotos(files);
+        $('uploadLayout').scrollIntoView({block:'start'});
+        toast('Originals queued for a new scan. Add the missing pages, then scan together. The old scan stays in History.', 6000);
+      } catch (err) { toast(err.message); }
+      finally { lockQueue(false); }
+      return;
+    }
     const compare = e.target.closest('[data-review-field]');
     if (compare) {
       if (state.headerDrafts.has(state.selectedGroupId)) return toast('Save or discard the header changes first.');
       const row = [...$('evidenceList').querySelectorAll('[data-field]')].find(r => r.dataset.field === compare.dataset.reviewField);
       if (!row) return toast('Wait for the evidence or run Verify with OCR again.');
+      const details = row.closest('details');
+      if (details) details.open = true;
       row.scrollIntoView({block:'center'});
       row.querySelector('button')?.focus({preventScroll:true});
       return;
@@ -1454,6 +1516,7 @@ function wireEvents() {
       const issue = getSelectedGroup()?.issues.find(i => i.id === edit.dataset.editIssue);
       if (!issue) return;
       if (issue.item_id) openItemEditor(issue.item_id);
+      else $('headerPanel').open = true;
       const key = issue.item_id ? 'itemField' : 'headerField';
       const container = issue.item_id ? $('itemModalFields') : $('headerFields');
       const input = [...container.querySelectorAll('input')].find(el => el.dataset[key] === issue.field);
@@ -1489,7 +1552,7 @@ function wireEvents() {
     const keep = btn.dataset.keepEvidence;
     const field = keep || btn.dataset.editEvidence || btn.dataset.confirmEvidence;
     const edit = Boolean(keep || btn.dataset.editEvidence);
-    const next = keep ? g.header[field] : edit ? window.prompt(`Exact printed ${field.replaceAll('_',' ')}`, btn.dataset.currentVal || '') : null;
+    const next = keep ? g.header[field] : btn.dataset.ocrValue || (edit ? window.prompt(`Exact printed ${field.replaceAll('_',' ')}`, btn.dataset.currentVal || '') : null);
     if (edit && !next?.trim()) return;
     btn.disabled = true;
     try {
@@ -1504,11 +1567,12 @@ function wireEvents() {
   });
   $('itemRows').addEventListener('click', async (e) => {
     const pbtn = e.target.closest('[data-view-photo]');
-    if (pbtn && pbtn.dataset.viewPhoto) { state.selectedPhotoId = pbtn.dataset.viewPhoto; const g = getSelectedGroup(); if (g) renderPhotoViewer(g); return; }
+    if (pbtn && pbtn.dataset.viewPhoto) { state.selectedPhotoId = pbtn.dataset.viewPhoto; const g = getSelectedGroup(); if (g) { renderPhotoViewer(g); $('viewerImage').scrollIntoView({block:'center'}); } return; }
     const ed = e.target.closest('[data-edit-item]');
     if (ed) return openItemEditor(ed.dataset.editItem);
     const del = e.target.closest('[data-delete-item]');
     if (del) {
+      if (!window.confirm('Remove this medicine row from the invoice?')) return;
       try { await apiFetch(`/api/items/${del.dataset.deleteItem}`, {method: 'DELETE'}); await refreshSessionAndGroup(); toast('Medicine row deleted.'); } catch (err) { toast(err.message); }
     }
   });
@@ -1579,7 +1643,7 @@ function wireEvents() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = match ? match[1] : 'MediVision.' + (format === 'xlsx' ? 'xlsx' : 'csv');
+      a.download = match ? match[1] : 'MediFlow.' + (format === 'xlsx' ? 'xlsx' : 'csv');
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
       if (state.selectedGroupId === g.id) $('step4').classList.add('done');

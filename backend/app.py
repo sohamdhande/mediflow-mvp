@@ -6,7 +6,7 @@ import sqlite3
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -32,6 +32,7 @@ from backend.auth import (
     verify_same_origin,
 )
 from backend.grouping import norm_gstin
+from backend.review_policy import CORRECTION_REQUIRED
 from backend.preprocess import normalize_image
 from backend.schemas import (
     ApproveGroupRequest,
@@ -472,6 +473,7 @@ class ClientOcrLinePayload(BaseModel):
 
 
 class ClientOcrPagePayload(BaseModel):
+    variant: Literal["original", "enhanced"] = "original"
     upload_order: int = Field(ge=1, le=200)
     image_sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
     engine: str = Field(default="paddleocr-js", pattern=r"^paddleocr-js$")
@@ -515,7 +517,7 @@ def save_client_ocr_results(
             raise HTTPException(status_code=403, detail="You do not own this scan session.")
 
         photos = conn.execute(
-            "SELECT id, upload_order, sha256, width, height FROM uploaded_photos WHERE session_id = ? ORDER BY upload_order",
+            "SELECT id, upload_order, sha256, width, height, enhanced_path FROM uploaded_photos WHERE session_id = ? ORDER BY upload_order",
             (session_id,),
         ).fetchall()
         by_order = {int(r["upload_order"]): r for r in photos}
@@ -530,13 +532,24 @@ def save_client_ocr_results(
             photo_row = by_order.get(page_res.upload_order)
             if not photo_row:
                 raise HTTPException(status_code=400, detail=f"No photo at upload_order {page_res.upload_order}.")
-            if page_res.image_sha256.lower() != str(photo_row["sha256"]).lower():
+            digest = photo_row["sha256"]
+            dimensions = photo_row["width"], photo_row["height"]
+            if page_res.variant == "enhanced":
+                from PIL import Image
+                try:
+                    path = Path(photo_row["enhanced_path"])
+                    digest = pipeline.compute_sha256(path.read_bytes())
+                    with Image.open(path) as enhanced:
+                        dimensions = enhanced.size
+                except (OSError, TypeError):
+                    raise HTTPException(409, "Prepared page unavailable. Resume with server OCR.")
+            if page_res.image_sha256.lower() != digest.lower():
                 raise HTTPException(
                     status_code=409,
                     detail=f"Image SHA-256 mismatch at upload_order {page_res.upload_order}.",
                 )
-            if (page_res.orig_width, page_res.orig_height) != (photo_row["width"], photo_row["height"]):
-                raise HTTPException(400, "OCR dimensions differ from the original photo.")
+            if (page_res.orig_width, page_res.orig_height) != dimensions:
+                raise HTTPException(400, "OCR dimensions differ from the selected image.")
             if page_res.coordinate_system != "xyxy_pixel_top_left":
                 raise HTTPException(400, "Unexpected OCR coordinate system.")
             if abs(page_res.width * page_res.orig_height - page_res.height * page_res.orig_width) > max(page_res.orig_width, page_res.orig_height):
@@ -592,6 +605,8 @@ def save_client_ocr_results(
                 "runtime": page_res.runtime,
                 "warnings": [],
             }
+            if page_res.variant == "enhanced":
+                stored["variant"] = "enhanced"
             photo_id = photo_row["id"]
             if conn.execute("SELECT 1 FROM invoice_pages WHERE photo_id=?", (photo_id,)).fetchone():
                 existing = conn.execute("SELECT result_json FROM ocr_cache WHERE photo_id=? AND engine='paddleocr-js'", (photo_id,)).fetchone()
@@ -981,15 +996,16 @@ def acknowledge_issue_route(
             raise HTTPException(status_code=404, detail="Validation issue not found.")
         if row["code"] == "OCR_AI_CONFLICT":
             raise HTTPException(409, "Choose the printed value or keep the invoice header in OCR evidence.")
-        if row["code"] == "INVALID_NUMBER":
-            raise HTTPException(409, "Correct the invalid number or clear the unreadable value before approval.")
-        if row["code"] == "EMPTY_EXPORT_QUANTITY":
-            raise HTTPException(409, "Check the quantity against the photo or change the export mapping.")
+        if row["code"] in CORRECTION_REQUIRED:
+            raise HTTPException(409, "Correct the extracted values or supply missing pages before approval.")
         conn.execute(
             "UPDATE validation_issues SET acknowledged = 1, acknowledged_by = ?, acknowledged_at = ? WHERE id = ?",
             (user["username"], db.utc_now(), issue_id),
         )
         gid = row["group_id"]
+        conn.execute("""UPDATE invoice_groups SET status=?,updated_at=?
+                        WHERE id=? AND status IN ('error','review','verified')""",
+                     (pipeline.open_issue_status(conn, gid), db.utc_now(), gid))
     return db.get_group_detail(gid) or {}
 
 
@@ -1017,12 +1033,7 @@ def approve_group_route(
             raise HTTPException(409, "Only invoices with completed extraction can be approved.")
         pipeline._validate_in_conn(conn, group_id)
         has_rows = conn.execute("SELECT 1 FROM medicine_items WHERE group_id=?", (group_id,)).fetchone()
-        errors = conn.execute("""SELECT COUNT(*) FROM validation_issues
-                                 WHERE group_id=? AND (acknowledged=0 OR code IN (
-                                     'INVALID_NUMBER','EMPTY_EXPORT_QUANTITY',
-                                     'SUBTOTAL_IN_MEDICINE_ROW','SHIFTED_ROW_AMOUNTS',
-                                     'ITEM_CODE_IS_HSN','INVALID_SUPPLIER_GSTIN','INVALID_BUYER_GSTIN'
-                                 ))""",
+        errors = conn.execute("SELECT COUNT(*) FROM validation_issues WHERE group_id=? AND acknowledged=0",
                               (group_id,)).fetchone()[0]
         if has_rows and not errors:
             conn.execute(
@@ -1095,6 +1106,14 @@ def export_group_route(
     user: dict[str, str] = Depends(scan_user),
 ) -> Response:
     verify_same_origin(request)
+    # Revalidate older approvals with the current policy. Commit new findings
+    # even when export is refused, so the operator can see what needs fixing.
+    with db.get_conn(write=True) as conn:
+        previous = conn.execute("SELECT status FROM invoice_groups WHERE id=?", (group_id,)).fetchone()
+        if previous and previous["status"] in ("approved", "exported"):
+            pipeline._validate_in_conn(conn, group_id)
+            conn.execute("UPDATE invoice_groups SET status=? WHERE id=? AND status='verified'",
+                         (previous["status"], group_id))
     # Serialize approval check and archival with edits so stale snapshots cannot regain approval.
     with db.get_conn(write=True) as conn:
         group, template, supplier = _resolve_group_export_context(group_id, template_id)
@@ -1103,9 +1122,7 @@ def export_group_route(
         if group["is_non_invoice"] or any(b["status"] != "succeeded" for b in group["batches"]):
             raise HTTPException(status_code=409, detail="Export blocked: finish extraction first.")
         if group.get("missing_pages"):
-            unack_missing = any(i["code"] == "MISSING_PAGES" and not i["acknowledged"] for i in group["issues"])
-            if unack_missing:
-                raise HTTPException(status_code=409, detail="Export blocked: missing invoice pages detected. Acknowledge or upload missing pages first.")
+            raise HTTPException(409, "Export blocked. Scan all invoice pages together.")
         if not group.get("items"):
             raise HTTPException(status_code=400, detail="Export blocked: invoice has no medicine items.")
         if any(not issue["acknowledged"] for issue in group["issues"]):
@@ -1498,7 +1515,8 @@ def _resolve_evidence(group_id, field_name, correction, request, user):
                      (value, normalized, value, user["username"], now, user["username"], now, now, row["id"]))
         conn.execute("""DELETE FROM validation_issues WHERE group_id=? AND field=?
                         AND code IN ('OCR_AI_CONFLICT','OCR_HEADER_REVIEW')""", (group_id, field_name))
-        conn.execute("UPDATE invoice_groups SET updated_at=? WHERE id=?", (now,group_id))
+        conn.execute("""UPDATE invoice_groups SET updated_at=?, status=CASE WHEN status IN ('review','error','verified')
+                        THEN ? ELSE status END WHERE id=?""", (now, pipeline.open_issue_status(conn, group_id), group_id))
         return _serialize_evidence(conn.execute("SELECT * FROM critical_field_evidence WHERE id=?", (row["id"],)).fetchone())
 
 

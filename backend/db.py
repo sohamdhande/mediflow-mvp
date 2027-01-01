@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from backend import config
+from backend.review_policy import CORRECTION_REQUIRED
 from backend.grouping import norm_gstin, norm_invoice_no
 
 
@@ -401,7 +402,14 @@ def _load_group_detail(conn: sqlite3.Connection, grow: sqlite3.Row) -> dict[str,
         "SELECT * FROM validation_issues WHERE group_id = ? ORDER BY CASE severity WHEN 'error' THEN 0 WHEN 'review' THEN 1 ELSE 2 END, created_at ASC",
         (gid,),
     ).fetchall()
-    g["issues"] = [dict(r, acknowledged=bool(r["acknowledged"])) for r in issues]
+    g["issues"] = [dict(r, requires_correction=r["code"] in CORRECTION_REQUIRED,
+                        acknowledged=bool(r["acknowledged"]) and r["code"] not in CORRECTION_REQUIRED) for r in issues]
+    # An OCR conflict can arrive after the original row checks.
+    by_id = {it["id"]: it for it in g["items"]}
+    for issue in g["issues"]:
+        it = by_id.get(issue["item_id"])
+        if it and not issue["acknowledged"] and it["row_status"] != "error":
+            it["row_status"] = "error" if issue["severity"] == "error" else "review"
     approvals = conn.execute(
         "SELECT * FROM approval_records WHERE group_id = ? ORDER BY created_at DESC",
         (gid,),

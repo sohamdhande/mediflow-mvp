@@ -104,3 +104,4 @@ class PaddleOcrEngine(OcrEngine):
         text = " ".join(ln.text for ln in res.lines).strip()
         conf = sum(ln.confidence for ln in res.lines) / len(res.lines)
         return text, round(conf, 4)
+

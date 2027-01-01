@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -78,6 +79,23 @@ def _to_int_or_none(value: Any) -> int | None:
         return None
 
 
+def _split_page_label(data: Any) -> Any:
+    """Recognize printed pagination only in page metadata, never invoice IDs."""
+    if not isinstance(data, dict):
+        return data
+    value = data.get("page_number")
+    if not isinstance(value, str):
+        return data
+    match = re.fullmatch(r"\s*(?:page(?:\s*no\.?)?\s*:?\s*)?(\d{1,5})\s*(?:/|of)\s*(\d{1,5})\s*", value, re.I)
+    if not match:
+        return data
+    page, total = map(int, match.groups())
+    explicit = data.get("total_pages")
+    if page > total or (explicit not in (None, "") and _to_int_or_none(explicit) != total):
+        raise ValueError("Conflicting printed page count.")
+    return {**data, "page_number": page, "total_pages": total}
+
+
 class PageIdentityOutput(BaseModel):
     """Strict schema for Stage 2 + Stage 3 (Classification & Invoice Identity)."""
 
@@ -95,6 +113,8 @@ class PageIdentityOutput(BaseModel):
     buyer_gstin: str | None = None
     order_number: str | None = None
     irn: str | None = None
+    _normalize_page_label = model_validator(mode="before")(_split_page_label)
+
     page_number: int | None = Field(default=None, ge=1, le=10000)
     total_pages: int | None = Field(default=None, ge=1, le=10000)
     confidence: dict[str, float] = Field(default_factory=dict)
@@ -263,6 +283,8 @@ class SinglePageResponse(MedicineBatchResponse):
     """Read the identity and medicine table together for exactly one photo."""
 
     doc_type: DocType
+    _normalize_page_label = model_validator(mode="before")(_split_page_label)
+
     page_number: int | None = Field(default=None, ge=1, le=10000)
     total_pages: int | None = Field(default=None, ge=1, le=10000)
     header: ExtractedHeader

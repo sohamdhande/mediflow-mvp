@@ -465,15 +465,15 @@ body,.main-area,.topbar,.card,.upload-zone,.field input,.field select,.button,.m
 .verified-details>summary::-webkit-details-marker{display:none}
 .verified-details[open]>summary{margin-bottom:8px}
 @media(max-width:760px){
-  .table-wrap{overflow:visible}
-  .review-table{min-width:0;display:block}
-  .review-table thead{display:none}
-  .review-table tbody{display:grid;gap:10px}
-  .review-table tr{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--soft)}
-  .review-table td{display:block;border:0;padding:2px 0;white-space:normal;font-size:11px}
-  .review-table td:nth-child(3){grid-column:1 / -1}
-  .review-table .medicine-name{max-width:none;font-size:12px}
-  .review-table td:last-child{grid-column:1 / -1;display:flex;gap:8px;justify-content:flex-end;padding-top:6px;border-top:1px solid var(--line)}
+  .items-card .table-wrap{overflow:visible}
+  .items-card .review-table{min-width:0;display:block}
+  .items-card .review-table thead{display:none}
+  .items-card .review-table tbody{display:grid;gap:10px}
+  .items-card .review-table tr{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--soft)}
+  .items-card .review-table td{display:block;border:0;padding:2px 0;white-space:normal;font-size:11px}
+  .items-card .review-table td:nth-child(3){grid-column:1 / -1}
+  .items-card .review-table .medicine-name{max-width:none;font-size:12px}
+  .items-card .review-table td:last-child{grid-column:1 / -1;display:flex;gap:8px;justify-content:flex-end;padding-top:6px;border-top:1px solid var(--line)}
   .form-grid{grid-template-columns:1fr 1fr}
   .modal-grid{grid-template-columns:1fr 1fr}
 }
@@ -509,3 +509,28 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible {o
 .evidence-actions button {white-space:normal;overflow-wrap:anywhere}
 #previewNote:empty {display:none}
 #ocrCoverage {line-height:1.5;padding-block:6px}
+
+/* Keep review actions and their evidence readable at phone widths. */
+#reviewSection,#sessionDashboard,#uploadLayout,.evidence-row,.field input{scroll-margin-top:90px}
+#ocrSettings>summary,.review-topic>summary,#headerPanel>summary{cursor:pointer;font-weight:650;font-size:14px;padding:8px 0}
+#ocrSettings[open]>summary,#headerPanel[open]>summary{margin-bottom:10px}
+#ocrSettings .ocr-actions,#ocrSettings .ocr-meta-grid{margin:12px 0}
+#headerPanel .card-title-row{flex-wrap:wrap}
+.review-topic{border-top:1px solid var(--line);padding:6px 0}
+#warningList .issue-row{font-size:13px;line-height:1.5}
+#warningList .issue-msg{min-width:0;flex:1 1 190px}
+#warningList button,.review-table .row-edit,.review-table .row-delete{min-height:40px;min-width:42px;font-size:13px}
+#reviewSection .evidence-actions button{white-space:normal;overflow-wrap:anywhere;max-width:100%}
+@media(max-width:760px){
+  #itemRows tr{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px}
+  #itemRows td{font-size:14px;overflow-wrap:anywhere;min-width:0;font-variant-numeric:tabular-nums}
+  #itemRows td[data-label]::before{content:attr(data-label);display:block;color:var(--muted);font-size:12px;margin-bottom:3px}
+  #itemRows .medicine-name{white-space:normal;overflow-wrap:anywhere;font-size:16px}
+  #itemRows td[data-label="Net amount"],#itemRows td[data-label="Paid qty"]{font-weight:700}
+  #itemRows td:nth-child(2){text-align:right}
+  #reviewSection .review-badges{flex-wrap:wrap}
+  #reviewSection .section-heading h2{font-size:20px;overflow-wrap:anywhere}
+  #reviewSection .issue-row{flex-wrap:wrap;align-items:start}
+  #reviewSection .issue-msg{flex-basis:75%}
+  #headerPanel .field:nth-child(1),#headerPanel .field:nth-child(6){grid-column:1 / -1}
+}
