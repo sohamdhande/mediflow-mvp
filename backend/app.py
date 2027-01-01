@@ -784,6 +784,7 @@ def export_group_route(
     group_id: str,
     request: Request,
     template_id: str | None = Query(default=None),
+    format: str = Query(default="csv", pattern="^(csv|xlsx)$"),
     user: dict[str, str] = Depends(require_user),
 ) -> Response:
     verify_same_origin(request)
@@ -802,6 +803,24 @@ def export_group_route(
             raise HTTPException(status_code=400, detail="Export blocked: invoice has no medicine items.")
         if group["status"] not in ("approved", "exported"):
             raise HTTPException(status_code=409, detail="Export blocked: approve the invoice after operator review before exporting.")
+
+        if format == "xlsx":
+            import re as _re
+
+            headers, rows = csv_engine.build_rows_for_template(
+                template=template,
+                header=group.get("header") or {},
+                items=group.get("items") or [],
+                supplier=supplier,
+            )
+            xlsx_bytes = csv_engine.render_xlsx_bytes(headers, rows)
+            safe_inv = _re.sub(r"[^a-zA-Z0-9_-]", "_", str((group.get("header") or {}).get("invoice_number") or group_id))[:60]
+            filename = f"{safe_inv}_MediVision.xlsx"
+            return Response(
+                content=xlsx_bytes,
+                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
 
         exp = csv_engine.generate_and_store_export(
             group_id=group_id,

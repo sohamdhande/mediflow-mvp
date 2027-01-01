@@ -248,10 +248,9 @@ class TesseractOcrEngine(OcrEngine):
 
 
 def get_ocr_engine() -> OcrEngine:
-    choice = os.getenv("OCR_ENGINE", "tesseract").strip().lower()
-    if choice in ("none", "off", "disabled"):
-        return NullOcrEngine()
-    return TesseractOcrEngine()
+    from backend.ocr.base import get_ocr_adapter
+
+    return get_ocr_adapter()
 
 
 class NullOcrEngine(OcrEngine):
@@ -273,3 +272,4 @@ class NullOcrEngine(OcrEngine):
 
     def recognize_crop(self, image: Image.Image, *, psm: int = 7) -> tuple[str, float]:
         return "", 0.0
+

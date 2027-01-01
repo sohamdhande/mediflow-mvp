@@ -162,6 +162,30 @@ def render_csv_bytes(headers: list[str], rows: list[list[str]], encoding: str = 
     return buf.getvalue().encode(safe_encoding, errors="replace")
 
 
+def render_xlsx_bytes(headers: list[str], rows: list[list[str]]) -> bytes:
+    """
+    Export exact headers and rows as an Excel (.xlsx) workbook.
+    Every cell is written as an explicit string with '@' text format when it contains
+    leading zeros or separators ('/', '-') so Excel never strips zeros or mangles invoice numbers.
+    """
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Invoice"
+    ws.append(headers)
+    for row in rows:
+        ws.append(row)
+        r_idx = ws.max_row
+        for c_idx, val in enumerate(row, start=1):
+            cell = ws.cell(row=r_idx, column=c_idx)
+            cell.value = "" if val is None else str(val)
+            cell.number_format = "@"
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
 def generate_and_store_export(
     *,
     group_id: str,
