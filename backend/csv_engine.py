@@ -75,7 +75,10 @@ def _format_like_sample(value: Any, sample: str) -> str:
     text = "" if value is None else str(value).strip()
     if not text:
         return ""
-    sample_text = (sample or "").strip()
+    # Always strip thousands separators from plain numeric amounts (e.g. "1,245.79" -> "1245.79").
+    if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{2,3})+\.\d+", text) or re.fullmatch(r"[+-]?\d{1,3}(?:,\d{2,3})+", text):
+        text = text.replace(",", "")
+    sample_text = (sample or "").strip().replace(",", "")
     if not sample_text:
         return text
     num_re = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)$")
@@ -89,7 +92,7 @@ def _format_like_sample(value: Any, sample: str) -> str:
         decimals = len(sample_text.split(".")[1])
         try:
             return f"{Decimal(text):.{decimals}f}"
-        except ValueError:
+        except Exception:
             return text
     return text
 
@@ -97,6 +100,13 @@ def _format_like_sample(value: Any, sample: str) -> str:
 def _get_field_value(source: str, header: dict[str, Any], item: dict[str, Any], supplier_code_map: dict[str, str]) -> Any:
     if not source or source == "blank":
         return ""
+    # Never copy invoice-level tax totals into round_off.
+    if source == "header.round_off" and item and header.get("round_off"):
+        ro = str(header.get("round_off") or "").strip().replace(",", "")
+        for tax_key in ("cgst_total", "sgst_total", "igst_total"):
+            tk = str(header.get(tax_key) or "").strip().replace(",", "")
+            if ro and tk and ro == tk:
+                return ""
     if source.startswith("header."):
         key = source.split(".", 1)[1]
         # Always export authoritative raw identifier (preserving '/', '-', leading zeros).

@@ -193,7 +193,7 @@ DEFAULT_COLUMN_MAP = {
     "sales_org_code": "constant.value",
     "sale_org_name": "constant.value",
     "invoice date": "header.invoice_date",
-    "item serial no": "blank",
+    "item serial no": "item.row_number",
     "item_code": "item.material_code",
     "item_name": "item.item_name",
     "pack": "item.pack",

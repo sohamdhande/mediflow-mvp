@@ -152,3 +152,68 @@ def test_confirm_evidence_rejects_invalid_gstin_checksum(tmp_path: Path, monkeyp
     assert r_ok.status_code == 200, r_ok.text
     assert r_ok.json()["status"] == "verified"
 
+
+def test_macleods_full_ground_truth_math_and_derived_taxes():
+    from decimal import Decimal
+    from backend.validation import derive_line_taxes_exact
+
+    gt = [
+        ("FG000258", "30042019", "ACCUZON PLUS 1.5 GM", "CSDP26115", "08/2028", "60", "10265.40", "80", "8212.32", "2053.08", "51.33"),
+        ("FG000256", "30042019", "ACCUZON PLUS 375",    "18260234A", "12/2027", "50", "2884.50",  "54", "1557.63", "1326.87", "33.17"),
+        ("FG000257", "30042019", "ACCUZON PLUS 750",    "18263921B", "07/2028", "30", "2680.50",  "54", "1447.47", "1233.03", "30.83"),
+        ("FG011152", "30049099", "BIONECT",             "18264203A", "08/2029", "10", "1369.00",  "9",  "123.21",  "1245.79", "31.14"),
+        ("FG016287", "30043912", "MACPRED 125",         "MFDF03",    "08/2028", "25", "6845.00",  "28", "1916.60", "4928.40", "123.21"),
+        ("FG013657", "30042019", "MACTAX 1 GM",         "18264953A", "10/2028", "50", "1472.00",  "16", "235.52",  "1236.48", "30.91"),
+        ("FG000284", "30042019", "ZONAMAX ES",          "18264580A", "09/2028", "20", "4157.80",  "67", "2785.73", "1372.07", "34.30"),
+    ]
+    assert sum(Decimal(r[6]) for r in gt) == Decimal("29674.20")
+    assert sum(Decimal(r[8]) for r in gt) == Decimal("16278.48")
+    assert sum(Decimal(r[9]) for r in gt) == Decimal("13395.72")
+    for r in gt:
+        assert Decimal(r[6]) - Decimal(r[8]) == Decimal(r[9])
+
+    items = [{"taxable_value": r[9], "net_amount": r[9]} for r in gt]
+    derived_cgst = derive_line_taxes_exact(items, "334.89")
+    assert [str(x) for x in derived_cgst] == [r[10] for r in gt]
+    assert sum(derived_cgst) == Decimal("334.89")
+
+
+def test_csv_strips_commas_blocks_tax_as_roundoff_and_maps_serial():
+    from backend import csv_engine, db
+
+    assert db.DEFAULT_COLUMN_MAP["item serial no"] == "item.row_number"
+    assert csv_engine._format_like_sample("1,245.79", "12.50") == "1245.79"
+    # Never copy invoice-level CGST/SGST total into round_off.
+    assert csv_engine._get_field_value(
+        "header.round_off",
+        {"round_off": "334.89", "cgst_total": "334.89", "sgst_total": "334.89"},
+        {"item_name": "BIONECT"},
+        {},
+    ) == ""
+
+
+def test_label_aware_field_extractor_separates_tax_inv_sap_inv_po_and_cust_code():
+    from backend.ocr.base import OcrLine, OcrPageResult
+    from backend.ocr.field_extractor import extract_labeled_fields
+
+    ocr = OcrPageResult(
+        engine="paddleocr-js",
+        page_number=1,
+        width=1000,
+        height=1400,
+        orig_width=1000,
+        orig_height=1400,
+        full_text="",
+        lines=[
+            OcrLine(text="TAX INV NO.: 261402128415", bbox=[20, 20, 400, 50], orig_bbox=[20, 20, 400, 50], confidence=0.98),
+            OcrLine(text="SAP INV NO.: 9001727697", bbox=[20, 60, 400, 90], orig_bbox=[20, 60, 400, 90], confidence=0.97),
+            OcrLine(text="PO NO.: 2515", bbox=[20, 100, 300, 130], orig_bbox=[20, 100, 300, 130], confidence=0.96),
+            OcrLine(text="CUSTOMER CODE: 1006029", bbox=[20, 140, 400, 170], orig_bbox=[20, 140, 400, 170], confidence=0.99),
+        ],
+    )
+    fields = extract_labeled_fields(ocr)
+    assert fields["invoice_number"]["value"] == "261402128415"
+    assert fields["sap_invoice_number"]["value"] == "9001727697"
+    assert fields["order_number"]["value"] == "2515"
+    assert fields["buyer_code"]["value"] == "1006029"
+

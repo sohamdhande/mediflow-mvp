@@ -39,6 +39,39 @@ def to_decimal(value: Any) -> Decimal | None:
         return None
 
 
+def derive_line_taxes_exact(
+    items: list[dict[str, Any]],
+    header_tax_total: Any,
+    *,
+    base_key: str = "taxable_value",
+) -> list[Decimal | None]:
+    """
+    Allocate an invoice-level GST total (e.g. CGST 334.89) proportionally across medicine rows
+    using Python Decimal with exact penny reconciliation so the derived amounts sum EXACTLY
+    to header_tax_total (never drifting by 1 paisa or copying the total into every row).
+    """
+    from decimal import ROUND_HALF_UP
+
+    total_tax = to_decimal(header_tax_total)
+    bases = [to_decimal(it.get(base_key)) if to_decimal(it.get(base_key)) is not None else to_decimal(it.get("net_amount")) for it in items]
+    if total_tax is None or not items or any(b is None for b in bases):
+        return [None] * len(items)
+    base_sum = sum((b for b in bases if b is not None), Decimal("0"))
+    if base_sum <= 0:
+        return [None] * len(items)
+    allocated: list[Decimal] = []
+    running = Decimal("0")
+    for idx, b in enumerate(bases):
+        assert b is not None
+        if idx == len(bases) - 1:
+            amt = (total_tax - running).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        else:
+            amt = (total_tax * b / base_sum).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            running += amt
+        allocated.append(amt)
+    return allocated
+
+
 def _issue(
     *,
     code: str,

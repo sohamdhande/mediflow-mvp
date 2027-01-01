@@ -8,9 +8,11 @@ from backend.ocr.base import OcrPageResult
 
 LABEL_PATTERNS: dict[str, re.Pattern[str]] = {
     "invoice_number": re.compile(r"(?:tax\s*invoice|invoice|inv|bill)\s*(?:no\.?|number|#)\s*[:\-]?", re.IGNORECASE),
+    "sap_invoice_number": re.compile(r"\bsap\s*(?:invoice|inv)\s*(?:no\.?|number|#)\s*[:\-]?", re.IGNORECASE),
     "invoice_date": re.compile(r"(?:invoice|inv|bill)\s*date\s*[:\-]?", re.IGNORECASE),
     "supplier_gstin": re.compile(r"\bgst(?:in|\s*no\.?)?\s*[:\-]?", re.IGNORECASE),
     "order_number": re.compile(r"(?:order|p\.?o\.?)\s*(?:no\.?|number)\s*[:\-]?", re.IGNORECASE),
+    "buyer_code": re.compile(r"(?:customer|cust\.?|party|dealer|buyer)\s*code\s*[:\-]?", re.IGNORECASE),
     "irn": re.compile(r"\birn\s*(?:no\.?)?\s*[:\-]?", re.IGNORECASE),
     "eway_bill": re.compile(r"e[\-\s]?way\s*bill\s*(?:no\.?)?\s*[:\-]?", re.IGNORECASE),
     "invoice_total_before_rounding": re.compile(r"(?:net\s*invoice\s*(?:amt|amount)|sub\s*total)\s*[:\-]?", re.IGNORECASE),
@@ -28,7 +30,7 @@ def extract_labeled_fields(ocr_result: OcrPageResult) -> dict[str, dict[str, Any
         for key, pat in LABEL_PATTERNS.items():
             for m in pat.finditer(txt):
                 field_name = key
-                if key == "invoice_number" and re.search(r"e[ -]?way\s*$", txt[:m.start()], re.I):
+                if key == "invoice_number" and re.search(r"(?:e[ -]?way|sap)\s*$", txt[:m.start()], re.I):
                     continue
                 if key == "supplier_gstin" and re.search(
                     r"\b(buyer|customer|recipient|consignee|bill(?:ed)?\s*to|ship\s*to)(?:'s)?\s*[:\-]?\s*$", txt[:m.start()], re.I
