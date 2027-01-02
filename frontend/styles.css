@@ -546,3 +546,14 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible {o
 .partial-notice { font-weight: 600; }
 @media(max-width: 450px) { .column-choice { grid-template-columns: 1fr; gap: .25rem; } }
 .issue-msg .row-source, .issue-msg small { display: block; margin-top: .35rem; }
+.saved-layouts-list { display: grid; gap: 12px; margin-top: 14px; }
+.saved-layout-card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--soft); }
+.saved-layout-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.saved-layout-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
+.layout-col-row { display: grid; gap: 4px; font-size: 10px; }
+.layout-col-row span { font-weight: 600; color: var(--ink); }
+.layout-col-row select { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font: 10px 'DM Sans'; background: var(--soft); color: var(--ink); }
+.sup-codes-details summary { cursor: pointer; font-weight: 600; font-size: 11px; color: var(--ink); }
+.sup-code-rows { display: grid; gap: 6px; }
+.sup-code-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; align-items: center; }
+@media(max-width: 520px) { .sup-code-row { grid-template-columns: 1fr auto; } .sup-code-row input:first-child { grid-column: 1 / -1; } }

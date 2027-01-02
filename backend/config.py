@@ -90,8 +90,8 @@ def get_ai_settings() -> dict[str, object]:
             "24576" if provider == "gemini" else "8192",
         )),
         "row_rereads": min(3, max(0, int(os.getenv("GRID_ROW_REREADS", "3")))),
-        "extraction_mode": os.getenv("EXTRACTION_MODE", "legacy").lower(),
-        "single_pass": os.getenv("EXTRACTION_MODE", "").lower() == "grid" or os.getenv("AI_SINGLE_PASS", str(single_pass)).lower() in ("1", "true", "yes"),
+        "extraction_mode": os.getenv("EXTRACTION_MODE", "grid").strip().lower(),
+        "single_pass": os.getenv("EXTRACTION_MODE", "grid").strip().lower() == "grid" or os.getenv("AI_SINGLE_PASS", str(single_pass)).lower() in ("1", "true", "yes"),
         "escalation_model": (
             os.getenv("GEMINI_ESCALATION_MODEL", "gemini-pro-latest").strip()
             if provider == "gemini" and os.getenv("GEMINI_AUTO_ESCALATE", "false").lower() in ("1", "true", "yes")

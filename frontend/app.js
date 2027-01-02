@@ -9,6 +9,9 @@ const state = {
   templates: [],
   activeTemplateId: null,
   suppliers: [],
+  layouts: [],
+  layoutChoices: [],
+  gridScanTouched: false,
   editingItemId: null, // null when adding a new item
   editingSupplierId: null,
   maxPages: 40,
@@ -161,7 +164,7 @@ function navigate(view) {
   $('crumbCurrent').textContent = titles[view] || 'Scanner';
   $('sidebar').classList.remove('open');
   if (view === 'history') loadHistory(0);
-  if (view === 'suppliers') loadSuppliers();
+  if (view === 'suppliers') { loadSuppliers(); loadLayouts(); }
   if (view === 'template') loadTemplates();
   window.scrollTo({top: 0, behavior: 'smooth'});
 }
@@ -1260,30 +1263,86 @@ async function loadSuppliers() {
   } catch (err) { toast(err.message); }
 }
 
+async function loadLayouts() {
+  const host = $('savedLayoutsList');
+  if (!host) return;
+  try {
+    const data = await apiFetch('/api/layouts');
+    state.layouts = data.layouts || [];
+    state.layoutChoices = data.choices || [];
+    if (!state.layouts.length) {
+      host.innerHTML = '<div class="muted small" style="padding:14px 0">No saved bill column layouts yet. Scan a bill with "Read by printed columns" and save its mapping with Remember checked.</div>';
+      return;
+    }
+    const choices = state.layoutChoices;
+    host.innerHTML = state.layouts.map((lay, idx) => {
+      const title = lay.supplier_name ? `${lay.supplier_name} · ${lay.gstin}` : lay.gstin;
+      const rows = (lay.titles || []).map((col, ci) => {
+        const cur = (lay.keys || [])[ci] || 'ignore';
+        const opts = choices.map((ch) => `<option value="${escapeHtml(ch)}" ${ch === cur ? 'selected' : ''}>${escapeHtml(ch)}</option>`).join('');
+        return `<div class="layout-col-row"><span>${escapeHtml(col)}</span><select data-layout-col="${ci}">${opts}</select></div>`;
+      }).join('');
+      return `
+        <form class="saved-layout-card" data-saved-layout-idx="${idx}">
+          <div class="saved-layout-head">
+            <div>
+              <strong>${escapeHtml(title)}</strong>
+              <div class="muted small">${(lay.titles || []).length} columns · Saved by ${escapeHtml(lay.confirmed_by || 'operator')}</div>
+            </div>
+            <div class="action-btn-group">
+              <button class="button button-primary button-sm" type="submit">Save</button>
+              <button class="button button-secondary button-sm danger-text" data-delete-layout="${idx}" type="button">Delete</button>
+            </div>
+          </div>
+          <div class="saved-layout-grid">${rows}</div>
+        </form>`;
+    }).join('');
+  } catch (err) { toast(err.message); }
+}
+
+function appendSupCodeRow(name = '', code = '') {
+  const host = $('supCodeRows');
+  if (!host) return;
+  const row = document.createElement('div');
+  row.className = 'sup-code-row';
+  row.innerHTML = `<input data-sup-med placeholder="Medicine name on bill" value="${escapeHtml(name)}"><input data-sup-code placeholder="Your item code" value="${escapeHtml(code)}"><button class="row-delete" data-remove-sup-code type="button" aria-label="Remove">×</button>`;
+  host.appendChild(row);
+}
+
 function openSupplierModal(supplier = null) {
   state.editingSupplierId = supplier?.id || null;
-  $('supplierModalTitle').textContent = supplier ? 'Edit supplier profile' : 'Add supplier profile';
+  $('supplierModalTitle').textContent = supplier ? 'Edit supplier' : 'Add supplier';
   $('supName').value = supplier?.name || '';
   $('supGstin').value = supplier?.gstin || '';
   $('supDateFmt').value = supplier?.default_date_format || '';
   $('supNotes').value = supplier?.layout_notes || '';
-  $('supCodeMap').value = JSON.stringify(supplier?.product_code_map || {}, null, 2);
+  const entries = Object.entries(supplier?.product_code_map || {});
+  if ($('supCodeRows')) {
+    $('supCodeRows').innerHTML = '';
+    entries.forEach(([name, code]) => appendSupCodeRow(name, code));
+  }
+  if ($('supCodesDetails')) $('supCodesDetails').open = entries.length > 0;
   $('supTemplate').innerHTML = '<option value="">Default template</option>' + state.templates.map((t) => `<option value="${t.id}" ${t.id === supplier?.default_template_id ? 'selected' : ''}>${escapeHtml(t.name)}</option>`).join('');
   $('supplierModal').hidden = false;
 }
 
 async function saveSupplier() {
-  let codeMap = {};
-  try { codeMap = JSON.parse($('supCodeMap').value.trim() || '{}'); } catch { return toast('Product code map must be valid JSON.'); }
+  const codeMap = {};
+  document.querySelectorAll('.sup-code-row').forEach((row) => {
+    const med = row.querySelector('[data-sup-med]')?.value.trim();
+    const code = row.querySelector('[data-sup-code]')?.value.trim();
+    if (med && code) codeMap[med] = code;
+  });
   const payload = {
     name: $('supName').value.trim(),
-    gstin: $('supGstin').value.trim() || null,
+    gstin: $('supGstin').value.trim().toUpperCase() || null,
     default_date_format: $('supDateFmt').value.trim() || null,
     default_template_id: $('supTemplate').value || null,
     layout_notes: $('supNotes').value.trim() || null,
     product_code_map: codeMap,
   };
-  if (!payload.name) return toast('Supplier name is required.');
+  if (!payload.name) return toast('Enter a supplier name.');
+  if (payload.gstin && payload.gstin.length !== 15) return toast('GSTIN should be 15 characters (or leave it blank).');
   try {
     if (state.editingSupplierId) {
       await apiFetch(`/api/suppliers/${state.editingSupplierId}`, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
@@ -1292,7 +1351,7 @@ async function saveSupplier() {
     }
     $('supplierModal').hidden = true;
     await loadSuppliers();
-    toast('Supplier profile saved.');
+    toast('Supplier saved.');
   } catch (err) { toast(err.message); }
 }
 
@@ -1329,6 +1388,12 @@ function renderTemplatesView() {
   $('templateMappedCount').textContent = mapped;
   $('templateUnmappedCount').textContent = tpl.headers.length - mapped;
   $('headerChips').innerHTML = tpl.headers.map((h) => `<span class="header-chip">${escapeHtml(h)}</span>`).join('');
+  const opts = tpl.format_options || {};
+  if ($('tplDateFmt')) $('tplDateFmt').value = tpl.date_format || '';
+  if ($('tplEncoding')) $('tplEncoding').value = tpl.encoding || 'utf-8-sig';
+  if ($('tplDiscMode')) $('tplDiscMode').value = opts.disc_percent_mode || 'preserve';
+  if ($('tplDecimalMode')) $('tplDecimalMode').value = opts.decimal_mode || 'preserve';
+  if ($('tplDeriveTaxes')) $('tplDeriveTaxes').checked = opts.derive_line_taxes !== false;
   $('mappingRows').innerHTML = tpl.headers.map((header, idx) => {
     const selected = tpl.mapping[header] || 'blank';
     const fixed = tpl.mapping[`${header}__fixed`] || '';
@@ -1341,10 +1406,21 @@ async function saveActiveTemplateMapping() {
   const tpl = getActiveTemplate(); if (!tpl) return;
   document.querySelectorAll('[data-map-header]').forEach((el) => { tpl.mapping[tpl.headers[Number(el.dataset.mapHeader)]] = el.value; });
   document.querySelectorAll('[data-fixed-header]').forEach((el) => { tpl.mapping[`${tpl.headers[Number(el.dataset.fixedHeader)]}__fixed`] = el.value; });
+  const body = {
+    name: tpl.name,
+    mapping: tpl.mapping,
+    date_format: $('tplDateFmt') ? ($('tplDateFmt').value || null) : (tpl.date_format || null),
+    encoding: $('tplEncoding') ? $('tplEncoding').value : (tpl.encoding || 'utf-8-sig'),
+    format_options: {
+      derive_line_taxes: $('tplDeriveTaxes') ? $('tplDeriveTaxes').checked : true,
+      disc_percent_mode: $('tplDiscMode') ? $('tplDiscMode').value : 'preserve',
+      decimal_mode: $('tplDecimalMode') ? $('tplDecimalMode').value : 'preserve',
+    },
+  };
   try {
-    await apiFetch(`/api/templates/${tpl.id}`, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name: tpl.name, mapping: tpl.mapping, encoding: tpl.encoding || 'utf-8-sig'})});
+    await apiFetch(`/api/templates/${tpl.id}`, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
     await loadTemplates();
-    toast('Template mapping saved to server.');
+    toast('Template settings saved.');
   } catch (err) { toast(err.message); }
 }
 
@@ -1369,6 +1445,9 @@ async function checkHealth() {
     state.maxFileBytes = data.max_file_bytes || state.maxFileBytes;
     state.maxTotalBytes = data.max_total_upload_bytes || state.maxTotalBytes;
     state.imagesPerRequest = Number(data.images_per_request || 3);
+    if ($('gridScan') && !state.gridScanTouched && data.extraction_mode) {
+      $('gridScan').checked = data.extraction_mode !== 'legacy';
+    }
     renderPhotos();
     $('aiStatus').classList.toggle('online', Boolean(data.ai_configured));
     const modelLabel = {gemini:'Gemini', nvidia: 'Nemotron Omni', zai: 'GLM-4.6V-Flash', groq: 'Groq', openai: 'OpenAI'}[data.ai_provider] || data.ai_provider || 'AI';
@@ -1797,6 +1876,12 @@ function wireEvents() {
   $('closeSupplierModal').addEventListener('click', () => $('supplierModal').hidden = true);
   $('cancelSupplierBtn').addEventListener('click', () => $('supplierModal').hidden = true);
   $('saveSupplierBtn').addEventListener('click', saveSupplier);
+  $('addSupCodeRowBtn')?.addEventListener('click', () => appendSupCodeRow());
+  $('supCodeRows')?.addEventListener('click', (e) => {
+    const rm = e.target.closest('[data-remove-sup-code]');
+    if (rm) rm.closest('.sup-code-row')?.remove();
+  });
+  $('gridScan')?.addEventListener('change', () => { state.gridScanTouched = true; });
   $('suppliersList').addEventListener('click', async (e) => {
     const ed = e.target.closest('[data-edit-supplier]');
     if (ed) return openSupplierModal(state.suppliers.find((s) => s.id === ed.dataset.editSupplier));
@@ -1804,6 +1889,35 @@ function wireEvents() {
     if (del && window.confirm('Delete this supplier profile?')) {
       try { await apiFetch(`/api/suppliers/${del.dataset.deleteSupplier}`, {method: 'DELETE'}); await loadSuppliers(); toast('Supplier deleted.'); } catch (err) { toast(err.message); }
     }
+  });
+  $('savedLayoutsList')?.addEventListener('submit', async (e) => {
+    const form = e.target.closest('[data-saved-layout-idx]');
+    if (!form) return;
+    e.preventDefault();
+    const lay = state.layouts[Number(form.dataset.savedLayoutIdx)];
+    if (!lay) return;
+    const keys = [...form.querySelectorAll('[data-layout-col]')].map((s) => s.value);
+    const btn = form.querySelector('button[type="submit"]');
+    if (btn) btn.disabled = true;
+    try {
+      await apiFetch(`/api/layouts/${encodeURIComponent(lay.gstin)}/${lay.fingerprint}`, {
+        method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({keys}),
+      });
+      await loadLayouts();
+      toast('Saved column layout updated.');
+    } catch (err) { toast(err.message); }
+    finally { if (btn) btn.disabled = false; }
+  });
+  $('savedLayoutsList')?.addEventListener('click', async (e) => {
+    const del = e.target.closest('[data-delete-layout]');
+    if (!del) return;
+    const lay = state.layouts[Number(del.dataset.deleteLayout)];
+    if (!lay || !window.confirm(`Delete saved column layout for ${lay.supplier_name || lay.gstin}?`)) return;
+    try {
+      await apiFetch(`/api/layouts/${encodeURIComponent(lay.gstin)}/${lay.fingerprint}`, {method: 'DELETE'});
+      await loadLayouts();
+      toast('Saved column layout deleted.');
+    } catch (err) { toast(err.message); }
   });
 
   // Templates

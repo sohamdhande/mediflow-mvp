@@ -94,7 +94,7 @@
               </div>
             </div>
 
-            <label class="layout-consent"><input type="checkbox" id="gridScan"> Read by printed columns (preview) · Up to 3 focused AI checks per invoice</label>
+            <label class="layout-consent"><input type="checkbox" id="gridScan" checked> Read by printed columns (auto-maps &amp; remembers new bills) · Up to 3 focused AI checks per invoice</label>
             <div class="action-row simple-action-row">
               <button class="button button-primary button-large scan-cta" id="extractBtn" type="button" disabled><span>✦</span> Scan invoices <span>→</span></button>
               <div class="muted small" id="extractHint" role="status"></div>
@@ -291,12 +291,21 @@
           <div>
             <div class="eyebrow">SUPPLIER PROFILES</div>
             <h1>Saved suppliers</h1>
-            <p>Bind a supplier's GSTIN to a default CSV template, date format, layout notes, and internal product-code map.</p>
+            <p>Save a supplier once so MediFlow recognizes their bills and exports the right CSV format automatically.</p>
           </div>
           <button class="button button-primary" id="newSupplierBtn" type="button">＋ Add supplier</button>
         </div>
         <div class="card suppliers-card">
           <div id="suppliersList" class="suppliers-list"></div>
+        </div>
+        <div class="card saved-layouts-card" style="margin-top:15px;padding:20px">
+          <div class="card-title-row">
+            <div>
+              <h2>Saved column layouts</h2>
+              <p>Saved mappings from each supplier's printed invoice headings to MediFlow fields. Edit or delete any layout here.</p>
+            </div>
+          </div>
+          <div id="savedLayoutsList" class="saved-layouts-list"></div>
         </div>
       </section>
 
@@ -324,6 +333,16 @@
           </div>
         </div>
         <div class="card mapping-card">
+          <div class="card-title-row"><div><h2>Output formatting</h2><p>Control how dates, decimals, discount percentages, and unprinted line GST export for this template.</p></div></div>
+          <div class="form-grid" style="margin-top:12px">
+            <div class="field"><label for="tplDateFmt">Date format</label><select id="tplDateFmt"><option value="">Preserve printed</option><option value="DD/MM/YYYY">DD/MM/YYYY</option><option value="DD-MM-YYYY">DD-MM-YYYY</option><option value="YYYY-MM-DD">YYYY-MM-DD</option><option value="DD.MM.YYYY">DD.MM.YYYY</option><option value="YYYY/MM/DD">YYYY/MM/DD</option></select></div>
+            <div class="field"><label for="tplEncoding">CSV encoding</label><select id="tplEncoding"><option value="utf-8-sig">UTF-8 (Excel friendly)</option><option value="utf-8">UTF-8</option><option value="cp1252">Windows-1252</option></select></div>
+            <div class="field"><label for="tplDiscMode">Discount % format</label><select id="tplDiscMode"><option value="preserve">Preserve printed</option><option value="integer">Whole number (54)</option><option value="fixed_2">Two decimals (54.00)</option></select></div>
+            <div class="field"><label for="tplDecimalMode">Prices &amp; amounts</label><select id="tplDecimalMode"><option value="preserve">Match template sample</option><option value="fixed_2">Always 2 decimals</option><option value="strip_zeros">Strip trailing zeros</option></select></div>
+          </div>
+          <label class="layout-consent" style="margin-top:12px"><input type="checkbox" id="tplDeriveTaxes" checked> Calculate missing line CGST/SGST/IGST amounts when invoice footer matches</label>
+        </div>
+        <div class="card mapping-card" style="margin-top:15px">
           <div class="card-title-row"><div><h2>Column mapping</h2><p>Map invoice fields to target columns, or enter fixed MediVision codes.</p></div><div class="action-btn-group"><button class="button button-secondary button-sm" id="autoMapBtn" type="button">Auto-map</button><button class="button button-secondary button-sm" id="setDefaultTplBtn" type="button">Set default</button><button class="button button-secondary button-sm danger-text" id="deleteTplBtn" type="button">Delete</button></div></div>
           <div class="mapping-table-wrap"><table class="mapping-table"><thead><tr><th>CSV column</th><th>Fill from</th><th>Fixed value (optional)</th></tr></thead><tbody id="mappingRows"></tbody></table></div>
           <div class="mapping-actions"><span class="muted small">Unmapped columns export blank. Never invent internal item codes.</span><button class="button button-primary" id="saveMappingBtn" type="button">Save template settings</button></div>
@@ -410,14 +429,19 @@
   <!-- SUPPLIER MODAL -->
   <div class="modal-backdrop" id="supplierModal" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="supplierModalTitle">
-      <div class="modal-header"><div><div class="eyebrow">SUPPLIER PROFILE</div><h2 id="supplierModalTitle">Add supplier</h2></div><button class="icon-button" id="closeSupplierModal" aria-label="Close">×</button></div>
+      <div class="modal-header"><div><div class="eyebrow">SUPPLIER</div><h2 id="supplierModalTitle">Add supplier</h2></div><button class="icon-button" id="closeSupplierModal" aria-label="Close">×</button></div>
       <div class="modal-grid supplier-form-grid">
-        <div class="field"><label for="supName">Supplier name</label><input id="supName" placeholder="e.g. Mankind Pharma Ltd."></div>
-        <div class="field"><label for="supGstin">GSTIN</label><input id="supGstin" placeholder="15-char GSTIN"></div>
-        <div class="field"><label for="supDateFmt">Default date format</label><input id="supDateFmt" placeholder="DD/MM/YYYY" list="dateFormats"></div>
-        <div class="field"><label for="supTemplate">Default template</label><select id="supTemplate"></select></div>
-        <div class="field full-span"><label for="supNotes">Layout / extraction notes</label><input id="supNotes" placeholder="Notes about table layout, schemes, etc."></div>
-        <div class="field full-span"><label for="supCodeMap">Product code map in JSON</label><textarea id="supCodeMap" rows="4" placeholder='{"medicine name": "INTERNAL_CODE"}'></textarea></div>
+        <div class="field"><label for="supName">Supplier name *</label><input id="supName" placeholder="e.g. Macleods Pharma Ltd."></div>
+        <div class="field"><label for="supGstin">GSTIN (from top of bill)</label><input id="supGstin" placeholder="e.g. 27AAACM4100C1Z9" maxlength="15"><small class="muted small">15 characters · helps match future bills automatically</small></div>
+        <div class="field"><label for="supDateFmt">Date format in CSV</label><select id="supDateFmt"><option value="">Keep same as bill</option><option value="DD/MM/YYYY">31/12/2026 (DD/MM/YYYY)</option><option value="DD-MM-YYYY">31-12-2026 (DD-MM-YYYY)</option><option value="YYYY-MM-DD">2026-12-31 (YYYY-MM-DD)</option><option value="DD.MM.YYYY">31.12.2026 (DD.MM.YYYY)</option><option value="YYYY/MM/DD">2026/12/31 (YYYY/MM/DD)</option></select></div>
+        <div class="field"><label for="supTemplate">CSV format to use</label><select id="supTemplate"></select></div>
+        <div class="field full-span"><label for="supNotes">Notes (optional)</label><input id="supNotes" placeholder="e.g. No item codes printed on this bill"></div>
+        <details class="field full-span sup-codes-details" id="supCodesDetails">
+          <summary>Extra medicine codes (optional)</summary>
+          <p class="muted small" style="margin:6px 0 8px">Only add codes here if your software needs item codes that are not printed on the bill.</p>
+          <div id="supCodeRows" class="sup-code-rows"></div>
+          <button class="button button-secondary button-sm" id="addSupCodeRowBtn" type="button" style="margin-top:8px">＋ Add medicine code</button>
+        </details>
       </div>
       <div class="modal-footer"><button class="button button-secondary" id="cancelSupplierBtn">Cancel</button><button class="button button-primary" id="saveSupplierBtn">Save supplier</button></div>
     </div>

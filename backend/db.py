@@ -187,7 +187,19 @@ def init_db() -> None:
         if "006_row_checks" not in applied:
             conn.execute((config.MIGRATIONS_DIR / "006_row_checks.sql").read_text(encoding="utf-8"))
             conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES ('006_row_checks', ?)", (utc_now(),))
+        if "007_template_format_options" not in applied:
+            tpl_cols = {r["name"] for r in conn.execute("PRAGMA table_info(csv_templates)").fetchall()}
+            if "format_options_json" not in tpl_cols:
+                conn.execute("ALTER TABLE csv_templates ADD COLUMN format_options_json TEXT")
+            conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES ('007_template_format_options', ?)", (utc_now(),))
         _seed_default_template(conn)
+
+
+DEFAULT_FORMAT_OPTIONS: dict[str, Any] = {
+    "derive_line_taxes": True,
+    "decimal_mode": "preserve",       # "preserve" | "fixed_2" | "strip_zeros"
+    "disc_percent_mode": "preserve",  # "preserve" | "integer" | "fixed_2"
+}
 
 
 def invoice_key(gstin: str | None, number: str | None) -> str | None:
@@ -326,6 +338,8 @@ def serialize_template(row: sqlite3.Row) -> dict[str, Any]:
     d["headers"] = json_loads(d.pop("headers_json", None), [])
     d["sample_row"] = json_loads(d.pop("sample_row_json", None), [])
     d["mapping"] = json_loads(d.pop("mapping_json", None), {})
+    raw_opts = json_loads(d.pop("format_options_json", None), {})
+    d["format_options"] = {**DEFAULT_FORMAT_OPTIONS, **(raw_opts if isinstance(raw_opts, dict) else {})}
     d["is_default"] = bool(d.get("is_default"))
     return d
 

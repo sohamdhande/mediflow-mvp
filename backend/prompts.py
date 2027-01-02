@@ -179,7 +179,9 @@ No carry forward as payable. No guessed totals. Preserve printed identifiers, da
 table_headers: ordered array of exact column titles. Combine stacked headings with their units.
 Split repeated subcolumns into distinct titles including parent, e.g. CGST % and CGST Amount.
 Split stacked product code and description, quantity and UOM into separate columns.
-rows: one positional array per medicine including unnumbered rows. Join wrapped names. Align
+rows: one positional array per medicine including unnumbered rows. Join wrapped names. Do not prepend
+division or section banner headings (lines with no serial, batch, quantity or amount) onto the product
+name below them. Align
 horizontally using batch and expiry. Include a quoted string or null for EVERY column in EVERY
 row, including blank columns. Keep decimal points and leading zeros. Distinguish S/5 and O/0.
 Do not calculate, correct, reorder or shift cells. Skip labels, repeated headers, subtotals,

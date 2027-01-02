@@ -1091,7 +1091,7 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
         disputes = {}
         if orow.bbox and orow.source_photo_id in page_sizes:
             height, original = page_sizes[orow.source_photo_id]
-            pad = (orow.bbox[3] - orow.bbox[1]) * .35
+            pad = min((orow.bbox[3] - orow.bbox[1]) * .20, height * .012)
             if height and 0 < pad < height * .08:
                 row_evidence[matched["id"]] = dict(
                     band=[max(0, (orow.bbox[1]-pad)/height), min(1, (orow.bbox[3]+pad)/height)],

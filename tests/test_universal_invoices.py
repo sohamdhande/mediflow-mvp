@@ -386,3 +386,106 @@ def test_explicit_tax_inclusive_cell_requires_exact_amount_and_batch():
     product.batch_number = "B987"
     cell.text = "210.50"
     assert _printed_tax_inclusive_value(data,row,product) is None
+
+
+def test_saved_layouts_crud_and_validation(client):
+    from backend import column_mapper
+
+    titles = ["Product", "Batch", "Custom Extra"]
+    fp = column_mapper.fingerprint(titles)
+    gstin = "27AACCH1407M1ZN"
+    with db.get_conn(write=True) as conn:
+        conn.execute(
+            "INSERT INTO invoice_layouts (gstin, fingerprint, titles, mapping, confirmed_by, updated_at) VALUES (?, ?, ?, ?, 'op', ?)",
+            (gstin, fp, db.json_dumps(titles), db.json_dumps(["item_name", "batch_number", "ignore"]), db.utc_now()),
+        )
+    listed = client.get("/api/layouts")
+    assert listed.status_code == 200
+    body = listed.json()
+    assert len(body["layouts"]) == 1
+    assert body["layouts"][0]["gstin"] == gstin
+    assert "item_name" in body["choices"]
+
+    # Reject duplicate mapping or bad fingerprint
+    bad_dup = client.put(f"/api/layouts/{gstin}/{fp}", json={"keys": ["item_name", "item_name", "ignore"]})
+    assert bad_dup.status_code == 422
+    bad_fp = client.put(f"/api/layouts/{gstin}/not-a-hash", json={"keys": ["item_name", "batch_number", "ignore"]})
+    assert bad_fp.status_code == 400
+
+    # Valid update persists
+    upd = client.put(f"/api/layouts/{gstin}/{fp}", json={"keys": ["item_name", "batch_number", "pack"]})
+    assert upd.status_code == 200
+    assert upd.json()["keys"] == ["item_name", "batch_number", "pack"]
+
+    # Delete removes row
+    assert client.delete(f"/api/layouts/{gstin}/{fp}").status_code == 200
+    assert client.get("/api/layouts").json()["layouts"] == []
+
+
+def test_template_format_options_and_default_grid_mode(client, monkeypatch):
+    from backend import csv_engine
+
+    monkeypatch.delenv("EXTRACTION_MODE", raising=False)
+    health = client.get("/api/health").json()
+    assert health["extraction_mode"] == "grid"
+    assert health["single_pass"] is True
+
+    tpl = client.get("/api/templates").json()["templates"][0]
+    assert tpl["format_options"]["derive_line_taxes"] is True
+    assert tpl["format_options"]["decimal_mode"] == "preserve"
+    assert tpl["format_options"]["disc_percent_mode"] == "preserve"
+
+    bad = client.put(f"/api/templates/{tpl['id']}", json={"mapping": tpl["mapping"], "format_options": {"decimal_mode": "bogus"}})
+    assert bad.status_code == 422
+
+    saved = client.put(
+        f"/api/templates/{tpl['id']}",
+        json={
+            "name": tpl["name"],
+            "mapping": tpl["mapping"],
+            "date_format": "DD/MM/YYYY",
+            "encoding": "utf-8-sig",
+            "format_options": {"derive_line_taxes": False, "disc_percent_mode": "integer", "decimal_mode": "fixed_2"},
+        },
+    ).json()
+    assert saved["format_options"] == {"derive_line_taxes": False, "disc_percent_mode": "integer", "decimal_mode": "fixed_2"}
+
+    headers, rows = csv_engine.build_rows_for_template(
+        template=saved,
+        header={
+            "invoice_number": "004/26/S/7300",
+            "invoice_date": "29-12-2026",
+            "taxable_total": "100.00",
+            "cgst_total": "2.50",
+            "sgst_total": "2.50",
+            "invoice_total": "105",
+        },
+        items=[{
+            "row_number": 1, "item_name": "TEST", "batch_number": "00123", "hsn_code": "00300490",
+            "discount_percent": "54.00", "billing_rate": "10", "ptr": "12.5", "net_amount": "100",
+            "cgst_rate": "2.50%", "sgst_rate": "2.50%",
+        }],
+    )
+    row_map = dict(zip(headers, rows[0]))
+    assert row_map["Invoice number"] == "004/26/S/7300"
+    assert row_map["Invoice date"] == "29/12/2026"
+    assert row_map["Disc %"] == "54"
+    assert row_map["Billing_Rate"] == "10.00"
+    assert row_map["PTR"] == "12.50"
+    assert row_map["CGST_Amt"] == ""
+    assert row_map["SGST_Amt"] == ""
+    assert row_map["Total Invoice amount"] == "105.00"
+    assert row_map["BatchNo"] == "00123"
+    assert row_map["HSN_Code"] == "00300490"
+
+    # Strip zeros + fixed_2 discount %
+    saved["format_options"] = {"derive_line_taxes": True, "disc_percent_mode": "fixed_2", "decimal_mode": "strip_zeros"}
+    headers2, rows2 = csv_engine.build_rows_for_template(
+        template=saved,
+        header={"invoice_number": "004/26/S/7300", "taxable_total": "100.00", "cgst_total": "2.50", "sgst_total": "2.50"},
+        items=[{"row_number": 1, "item_name": "TEST", "discount_percent": "54", "billing_rate": "10.00", "net_amount": "100.00", "cgst_rate": "2.50", "sgst_rate": "2.50"}],
+    )
+    row_map2 = dict(zip(headers2, rows2[0]))
+    assert row_map2["Disc %"] == "54.00"
+    assert row_map2["Billing_Rate"] == "10"
+    assert row_map2["CGST_Amt"] == "2.5"

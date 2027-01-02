@@ -996,6 +996,7 @@ def test_cloud_single_pass_requests(client, monkeypatch, provider, key, host, mo
     monkeypatch.setenv(key, "synthetic-test-key")
     monkeypatch.setenv("AI_MAX_COMPLETION_TOKENS", "950")
     monkeypatch.setenv("AI_MAX_RETRIES", "0")
+    monkeypatch.setenv("EXTRACTION_MODE", "legacy")
     monkeypatch.delenv("AI_SINGLE_PASS", raising=False)
     monkeypatch.setattr(config, "IMAGES_PER_REQUEST", 1)
     for setting in ("NVIDIA_MAX_COMPLETION_TOKENS", "ZAI_MAX_COMPLETION_TOKENS"):

@@ -396,6 +396,7 @@ class SaveTemplateMappingRequest(BaseModel):
     mapping: dict[str, str]
     date_format: str | None = None
     encoding: str = "utf-8-sig"
+    format_options: dict[str, Any] | None = None
     is_default: bool | None = None
 
 
@@ -440,3 +441,7 @@ class LayoutDecision(BaseModel):
     keys: list[str] = Field(min_length=1, max_length=80)
     remember: bool = False
     updated_at: str
+
+
+class SavedLayoutUpdate(BaseModel):
+    keys: list[str] = Field(min_length=1, max_length=80)

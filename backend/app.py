@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 from contextlib import asynccontextmanager
@@ -42,6 +43,7 @@ from backend.schemas import (
     MergeGroupsRequest,
     MovePageRequest,
     ReorderPagesRequest,
+    SavedLayoutUpdate,
     SaveTemplateMappingRequest,
     SetPageRoleRequest,
     SplitGroupRequest,
@@ -260,6 +262,7 @@ def health(request: Request) -> dict[str, Any]:
         "images_per_request": config.IMAGES_PER_REQUEST,
         "ai_max_concurrency": config.AI_MAX_CONCURRENCY,
         "single_pass": cfg["single_pass"],
+        "extraction_mode": cfg["extraction_mode"],
     }
     if not valid_provider:
         payload["error"] = str(cfg["missing_message"])
@@ -1266,6 +1269,26 @@ def upload_template_route(
     return db.serialize_template(row)
 
 
+def _clean_format_options(raw: dict[str, Any] | None, current_json: str | None) -> dict[str, Any]:
+    existing = db.json_loads(current_json, {})
+    merged = {**db.DEFAULT_FORMAT_OPTIONS, **(existing if isinstance(existing, dict) else {})}
+    if raw is None:
+        return merged
+    if "derive_line_taxes" in raw:
+        if not isinstance(raw["derive_line_taxes"], bool):
+            raise HTTPException(422, "derive_line_taxes must be true or false.")
+        merged["derive_line_taxes"] = raw["derive_line_taxes"]
+    if "decimal_mode" in raw:
+        if raw["decimal_mode"] not in ("preserve", "fixed_2", "strip_zeros"):
+            raise HTTPException(422, "Invalid decimal_mode.")
+        merged["decimal_mode"] = raw["decimal_mode"]
+    if "disc_percent_mode" in raw:
+        if raw["disc_percent_mode"] not in ("preserve", "integer", "fixed_2"):
+            raise HTTPException(422, "Invalid disc_percent_mode.")
+        merged["disc_percent_mode"] = raw["disc_percent_mode"]
+    return merged
+
+
 @app.put("/api/templates/{template_id}")
 def update_template_route(
     template_id: str,
@@ -1280,11 +1303,13 @@ def update_template_route(
             raise HTTPException(status_code=404, detail="Template not found.")
         if payload.supplier_id and not conn.execute("SELECT 1 FROM suppliers WHERE id=?", (payload.supplier_id,)).fetchone():
             raise HTTPException(404, "Supplier not found.")
+        new_opts = _clean_format_options(payload.format_options, existing["format_options_json"])
+        old_opts = {**db.DEFAULT_FORMAT_OPTIONS, **(db.json_loads(existing["format_options_json"], {}) or {})}
         if db.json_loads(existing["mapping_json"]) != payload.mapping or (
             "date_format" in payload.model_fields_set and existing["date_format"] != payload.date_format
         ) or (
             "encoding" in payload.model_fields_set and existing["encoding"] != payload.encoding
-        ):
+        ) or old_opts != new_opts:
             conn.execute("""UPDATE invoice_groups SET status='review' WHERE template_id=?
                             AND status IN ('approved','exported')""", (template_id,))
         if payload.is_default:
@@ -1292,7 +1317,7 @@ def update_template_route(
         conn.execute(
             """
             UPDATE csv_templates
-            SET name = ?, supplier_id = ?, mapping_json = ?, date_format = ?, encoding = ?, is_default = ?, updated_at = ?
+            SET name = ?, supplier_id = ?, mapping_json = ?, date_format = ?, encoding = ?, format_options_json = ?, is_default = ?, updated_at = ?
             WHERE id = ?
             """,
             (
@@ -1301,6 +1326,7 @@ def update_template_route(
                 db.json_dumps(payload.mapping),
                 payload.date_format if "date_format" in payload.model_fields_set else existing["date_format"],
                 payload.encoding if "encoding" in payload.model_fields_set else existing["encoding"],
+                db.json_dumps(new_opts),
                 existing["is_default"] if payload.is_default is None else (1 if payload.is_default else 0),
                 db.utc_now(),
                 template_id,
@@ -1329,6 +1355,93 @@ def delete_template_route(
             raise HTTPException(status_code=404, detail="Template not found.")
         if not conn.execute("SELECT 1 FROM csv_templates WHERE is_default=1").fetchone():
             conn.execute("UPDATE csv_templates SET is_default=1 WHERE id=?", (pipeline._default_template_id(conn),))
+    return {"status": "deleted"}
+
+
+@app.get("/api/layouts")
+def list_saved_layouts_route(_user: dict[str, str] = Depends(require_user)) -> dict[str, Any]:
+    from backend import column_mapper
+
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT l.gstin, l.fingerprint, l.titles, l.mapping, l.confirmed_by, l.updated_at,
+                   s.name AS supplier_name
+            FROM invoice_layouts l
+            LEFT JOIN suppliers s ON s.gstin = l.gstin
+            ORDER BY COALESCE(s.name, l.gstin) ASC, l.updated_at DESC
+            """
+        ).fetchall()
+    return {
+        "layouts": [
+            {
+                "gstin": r["gstin"],
+                "supplier_name": r["supplier_name"],
+                "fingerprint": r["fingerprint"],
+                "titles": db.json_loads(r["titles"], []),
+                "keys": db.json_loads(r["mapping"], []),
+                "confirmed_by": r["confirmed_by"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ],
+        "choices": list(column_mapper.CHOICES),
+    }
+
+
+@app.put("/api/layouts/{gstin}/{layout_fingerprint}")
+def update_saved_layout_route(
+    gstin: str,
+    layout_fingerprint: str,
+    payload: SavedLayoutUpdate,
+    request: Request,
+    user: dict[str, str] = Depends(require_user),
+) -> dict[str, Any]:
+    from backend import column_mapper
+
+    verify_same_origin(request)
+    clean_gstin = gstin.strip().upper()
+    if not re.fullmatch(r"[a-f0-9]{64}", layout_fingerprint):
+        raise HTTPException(400, "Invalid layout fingerprint.")
+    keys = payload.keys
+    if column_mapper.ambiguous(keys) or any(k not in column_mapper.CHOICES for k in keys) or "item_name" not in keys:
+        raise HTTPException(422, "Map one product description and use each field only once.")
+    with db.get_conn(write=True) as conn:
+        existing = conn.execute(
+            "SELECT titles FROM invoice_layouts WHERE gstin = ? AND fingerprint = ?",
+            (clean_gstin, layout_fingerprint),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Saved layout not found.")
+        titles = db.json_loads(existing["titles"], [])
+        if len(titles) != len(keys):
+            raise HTTPException(422, "Select a field for every saved column.")
+        now = db.utc_now()
+        conn.execute(
+            "UPDATE invoice_layouts SET mapping = ?, confirmed_by = ?, updated_at = ? WHERE gstin = ? AND fingerprint = ?",
+            (db.json_dumps(keys), user["username"], now, clean_gstin, layout_fingerprint),
+        )
+    return {"gstin": clean_gstin, "fingerprint": layout_fingerprint, "titles": titles, "keys": keys, "updated_at": now}
+
+
+@app.delete("/api/layouts/{gstin}/{layout_fingerprint}")
+def delete_saved_layout_route(
+    gstin: str,
+    layout_fingerprint: str,
+    request: Request,
+    _user: dict[str, str] = Depends(require_user),
+) -> dict[str, str]:
+    verify_same_origin(request)
+    clean_gstin = gstin.strip().upper()
+    if not re.fullmatch(r"[a-f0-9]{64}", layout_fingerprint):
+        raise HTTPException(400, "Invalid layout fingerprint.")
+    with db.get_conn(write=True) as conn:
+        res = conn.execute(
+            "DELETE FROM invoice_layouts WHERE gstin = ? AND fingerprint = ?",
+            (clean_gstin, layout_fingerprint),
+        )
+        if res.rowcount == 0:
+            raise HTTPException(404, "Saved layout not found.")
     return {"status": "deleted"}
 
 

@@ -218,7 +218,34 @@ def build_rows_for_template(
     mapping: dict[str, str] = template.get("mapping") or {}
     raw_code_map = (supplier or {}).get("product_code_map") or {}
     code_map = {str(k).strip().lower(): str(v).strip() for k, v in raw_code_map.items() if str(v).strip()}
-    derived_taxes = _derived_export_taxes(header, items)
+    opts = {**db.DEFAULT_FORMAT_OPTIONS, **(template.get("format_options") or {})}
+    derived_taxes = _derived_export_taxes(header, items) if opts["derive_line_taxes"] else {}
+
+    numeric_sources = {
+        "item.purchase_rate", "item.billing_rate", "item.ptr", "item.pts", "item.mrp",
+        "item.discount_amount", "item.taxable_value",
+        "item.cgst_amount", "item.sgst_amount", "item.igst_amount", "item.net_amount",
+        "header.taxable_total", "header.cgst_total", "header.sgst_total", "header.igst_total",
+        "header.round_off", "header.invoice_total",
+    }
+    raw_id_sources = {
+        "header.invoice_number", "header.supplier_gstin", "header.buyer_gstin",
+        "item.batch_number", "item.hsn_code", "item.material_code",
+    }
+
+    def _apply_decimal_mode(value: Any, mode: str) -> str | None:
+        text = "" if value is None else str(value).strip().replace(",", "")
+        if not text or not re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)", text):
+            return None
+        dec = Decimal(text)
+        if mode == "fixed_2":
+            return f"{dec:.2f}"
+        if mode == "integer":
+            return str(int(dec)) if dec == dec.to_integral_value() else format(dec.normalize(), "f")
+        if mode == "strip_zeros":
+            norm = format(dec.normalize(), "f")
+            return norm.rstrip(".") if "." in norm and norm.endswith(".") else norm
+        return None
 
     output_rows: list[list[str]] = []
     seq_start, seq_step = 10, 10
@@ -240,8 +267,14 @@ def build_rows_for_template(
                     val = _strip_percent(val)
                 if source in ("header.invoice_date", "header.due_date"):
                     val = _date_for_export(val, template.get("date_format") or (supplier or {}).get("default_date_format"))
-                if source in ("header.invoice_number", "header.supplier_gstin", "header.buyer_gstin", "item.batch_number"):
-                    row.append(str(val))
+                if source in raw_id_sources:
+                    row.append("" if val is None else str(val))
+                elif source == "item.discount_percent" and opts["disc_percent_mode"] != "preserve":
+                    formatted = _apply_decimal_mode(_strip_percent(val), opts["disc_percent_mode"])
+                    row.append(formatted if formatted is not None else _format_like_sample(val, sample))
+                elif source in numeric_sources and opts["decimal_mode"] != "preserve":
+                    formatted = _apply_decimal_mode(val, opts["decimal_mode"])
+                    row.append(formatted if formatted is not None else _format_like_sample(val, sample))
                 else:
                     row.append(_format_like_sample(val, sample))
         output_rows.append(row)
