@@ -59,6 +59,8 @@ def crop_bytes(page, evidence):
             pass
     path = page["original_path" if evidence["original"] else "enhanced_path"]
     with Image.open(path) as image:
+        if evidence["original"]:
+            ImageOps.exif_transpose(image, in_place=True)
         bounds = (0, int(image.height * top), image.width, min(image.height, int(image.height * bottom) + 1))
         out = io.BytesIO()
         image.crop(bounds).convert("RGB").save(out, format="JPEG", quality=94)

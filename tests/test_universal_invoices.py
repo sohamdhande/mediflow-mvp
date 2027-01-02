@@ -533,7 +533,7 @@ def test_five_page_optimizations_headers_totals_orientation_and_priority(tmp_pat
     ordered = sorted(items, key=lambda it: row_reread._priority_key(it, issues))
     assert [it["id"] for it in ordered] == ["i3", "i2", "i1"]
 
-    # 4. 5-page grid scan shares page-1 table_headers & effort_override='low', handles faint p.5 page_number & p.4 inv typo.
+    # 4. 5-page grid scan reads each page independently without sharing page-1 headers or lowering effort.
     headers = ["Product Name", "Batch", "Qty", "Billing Rate", "Taxable", "Total"]
     seen_calls = []
 
@@ -569,12 +569,11 @@ def test_five_page_optimizations_headers_totals_orientation_and_priority(tmp_pat
     sid, _ = pipeline.create_session_with_photos(files=files, created_by="tester")
     detail = pipeline.classify_and_group_session(sid, ai_client=object(), ai_cfg=dict(FAKE_CFG, extraction_mode="grid"), read_items=True)
     assert len(seen_calls) == 5
-    # Page 1 had no hint/override; pages 2..5 received page-1 header_hint and effort_override='low'.
+    # No page should receive page-1 header_hint or effort_override='low'.
     by_idx = {idx: (eff, txt) for idx, eff, txt in seen_calls}
-    assert by_idx[1][0] is None
-    for idx in (2, 3, 4, 5):
-        assert by_idx[idx][0] == "low"
-        assert "Product Name" in by_idx[idx][1]
+    for idx in (1, 2, 3, 4, 5):
+        assert by_idx[idx][0] is None
+        assert "Product Name" not in by_idx[idx][1]
     assert len(detail["groups"]) == 1
     grp = detail["groups"][0]
     assert len(grp["items"]) == 5
@@ -595,3 +594,105 @@ def test_five_page_optimizations_headers_totals_orientation_and_priority(tmp_pat
     refreshed = db.get_group_detail(grp["id"])
     assert len(refreshed["items"]) == 5
     assert any(i["code"] == "OCR_AI_CONFLICT" and i["field"] == "invoice_number" for i in refreshed["issues"])
+
+
+def test_row_reread_crop_applies_exif_orientation_on_original(tmp_path):
+    import io
+    from PIL import Image, ImageDraw
+    from backend import row_reread
+
+    # Stored pixels are 400x200 landscape; EXIF Orientation=6 displays upright as 200x400 portrait
+    # (90 deg CW). Raw left quarter (x=0..99) becomes the TOP quarter (y=0..99) upright.
+    img = Image.new("RGB", (400, 200), (0, 0, 255))
+    ImageDraw.Draw(img).rectangle([0, 0, 99, 199], fill=(255, 0, 0))
+    exif = Image.Exif()
+    exif[274] = 6  # Rotate 90 CW for upright display
+    orig_path = tmp_path / "exif_orig.jpg"
+    img.save(orig_path, "JPEG", quality=95, exif=exif.tobytes())
+
+    cropped = row_reread.crop_bytes(
+        {"original_path": str(orig_path), "enhanced_path": str(orig_path)},
+        {"original": True, "band": [0.0, 0.25]},
+    )
+    with Image.open(io.BytesIO(cropped)) as cim:
+        assert cim.size == (200, 101)
+        r, _g, b = cim.getpixel((cim.width // 2, cim.height // 2))
+        assert r > 200 and b < 60
+
+
+def test_grid_mode_independent_supplier_layouts_and_failure_isolation(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+    from backend import schemas
+    from backend.ai_client import AIExtractionError
+
+    layout_a = ["Item", "Batch", "Expiry", "Qty", "MRP", "Taxable"]
+    layout_b = ["Product Description", "Lot No", "Use Before", "Sale Qty", "PTR", "Net Value"]
+    calls = []
+
+    def fake_completion(_client, cfg, *, system_prompt, user_content, schema_cls, stage_label, **_kw):
+        idx = int(stage_label.split()[-1])
+        calls.append((idx, cfg.get("effort_override"), user_content[0]["text"]))
+        if idx == 1:
+            payload = {
+                "doc_type": "invoice_header", "page_number": 1, "total_pages": 1,
+                "header": {"supplier_name": "Alpha Pharma", "supplier_gstin": "27AAACM4100C1Z9", "invoice_number": "A/101"},
+                "table_headers": layout_a,
+                "rows": [["Alpha Tab", "AB1", "08/2028", "5", "100.00", "400.00"]],
+                "printed_row_count": 1,
+            }
+        else:
+            payload = {
+                "doc_type": "invoice_header", "page_number": 1, "total_pages": 1,
+                "header": {"supplier_name": "Beta Meds", "supplier_gstin": "27AACCH1407M1ZN", "invoice_number": "B/202"},
+                "table_headers": layout_b,
+                "rows": [["Beta Cap", "BB2", "09/2028", "3", "200.00", "550.00"]],
+                "printed_row_count": 1,
+            }
+        return schemas.TableGridResponse.model_validate(payload), {
+            "provider": "gemini", "model": "test", "attempt_count": 1, "prompt_tokens": 10, "completion_tokens": 10, "raw_json": payload,
+        }
+
+    monkeypatch.setattr(pipeline, "call_json_completion", fake_completion)
+    monkeypatch.setattr("backend.einvoice_qr.decode_einvoice_qr", lambda *_a, **_kw: None)
+    monkeypatch.setattr(pipeline, "_load_client_ocr_result", lambda *_a, **_kw: None)
+
+    files = [("sup_a.jpg", "image/jpeg", make_jpeg(marker=11)), ("sup_b.jpg", "image/jpeg", make_jpeg(marker=22))]
+    sid, _ = pipeline.create_session_with_photos(files=files, created_by="tester")
+    detail = pipeline.classify_and_group_session(
+        sid, ai_client=object(), ai_cfg=dict(FAKE_CFG, extraction_mode="grid"), read_items=True
+    )
+    by_idx = {idx: (eff, txt) for idx, eff, txt in calls}
+    assert set(by_idx) == {1, 2}
+    assert by_idx[1][0] is None and by_idx[2][0] is None
+    assert "Item" not in by_idx[2][1] and "Taxable" not in by_idx[2][1]
+    assert len(detail["groups"]) == 2
+    layouts = {g["header"]["invoice_number"]: g["pages"][0]["identity"]["layout"]["titles"] for g in detail["groups"]}
+    assert layouts == {"A/101": layout_a, "B/202": layout_b}
+
+    # Photo 1 failing must not stop photo 2 from running and saving its pending read.
+    fail_calls = []
+    def fail_first(_client, cfg, *, stage_label, user_content, **kw):
+        idx = int(stage_label.split()[-1])
+        fail_calls.append(idx)
+        if idx == 1:
+            raise AIExtractionError("simulated timeout", retryable=True)
+        return fake_completion(_client, cfg, stage_label=stage_label, user_content=user_content, **kw)
+
+    monkeypatch.setattr(pipeline, "call_json_completion", fail_first)
+    sid2, _ = pipeline.create_session_with_photos(
+        files=[("fail_a.jpg", "image/jpeg", make_jpeg(marker=33)), ("ok_b.jpg", "image/jpeg", make_jpeg(marker=44))],
+        created_by="tester",
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        pipeline.classify_and_group_session(
+            sid2, ai_client=object(), ai_cfg=dict(FAKE_CFG, extraction_mode="grid"), read_items=True
+        )
+    assert exc_info.value.status_code == 502
+    assert sorted(fail_calls) == [1, 2]
+    with db.get_conn() as conn:
+        saved = conn.execute(
+            "SELECT p.upload_order FROM pending_page_reads r JOIN uploaded_photos p ON p.id=r.photo_id WHERE p.session_id=?",
+            (sid2,),
+        ).fetchall()
+    assert [r["upload_order"] for r in saved] == [2]
+

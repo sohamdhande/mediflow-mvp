@@ -1,8 +1,11 @@
+import atexit
 import base64
 import io
 import json
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,6 +15,11 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+_SMOKE_TMP = tempfile.TemporaryDirectory(prefix="mediflow_smoke_")
+atexit.register(_SMOKE_TMP.cleanup)
+os.environ["MEDIFLOW_DATA_DIR"] = _SMOKE_TMP.name
+os.environ["MEDIFLOW_DB_PATH"] = str(Path(_SMOKE_TMP.name) / "smoke.db")
 
 from backend.app import app, normalize_image
 from backend.auth import hash_password, reset_auth_state_for_tests
@@ -23,8 +31,19 @@ TEST_USERS_JSON = json.dumps({
 
 
 @pytest.fixture(autouse=True)
-def isolated_auth(monkeypatch):
-    from backend import app as app_mod, config
+def isolated_auth(tmp_path, monkeypatch):
+    from backend import app as app_mod, config, db
+    data_dir = tmp_path / "data"
+    db_path = data_dir / "mediflow.db"
+    monkeypatch.setenv("MEDIFLOW_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MEDIFLOW_DB_PATH", str(db_path))
+    monkeypatch.setattr(config, "DATA_DIR", data_dir)
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+    monkeypatch.setattr(config, "PHOTOS_DIR", data_dir / "photos")
+    monkeypatch.setattr(config, "ORIGINALS_DIR", data_dir / "photos" / "originals")
+    monkeypatch.setattr(config, "ENHANCED_DIR", data_dir / "photos" / "enhanced")
+    monkeypatch.setattr(config, "EXPORTS_DIR", data_dir / "exports")
+    db.init_db()
     reset_auth_state_for_tests()
     monkeypatch.setenv("AUTH_USERS_JSON", TEST_USERS_JSON)
     monkeypatch.setenv("AUTH_COOKIE_SECURE", "false")

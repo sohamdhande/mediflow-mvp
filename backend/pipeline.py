@@ -471,20 +471,17 @@ def _classify_photos(session_id: str, photo_rows: list[dict[str, Any]], ai_clien
         return identities
 
     if read_items:
-        if ai_cfg.get("extraction_mode") == "grid" and len(unique_photos) >= 2:
-            first_res = _read_page(unique_photos[0], ai_client, ai_cfg)
-            hint_headers = (first_res[unique_photos[0]["id"]].get("layout") or {}).get("titles") or None
-            rest = ordered_jobs(
-                lambda photo: _read_page(
-                    photo, ai_client, ai_cfg,
-                    header_hint=hint_headers,
-                    effort_override="low" if hint_headers else None,
-                ),
-                unique_photos[1:],
-            )
-            results = [first_res, *rest]
-        else:
-            results = ordered_jobs(lambda photo: _read_page(photo, ai_client, ai_cfg), unique_photos)
+        def read_one(photo: dict[str, Any]) -> tuple[dict[str, dict[str, Any]] | None, Exception | None]:
+            try:
+                return _read_page(photo, ai_client, ai_cfg), None
+            except Exception as exc:
+                return None, exc
+
+        outcomes = ordered_jobs(read_one, unique_photos)
+        results = [ident for ident, err in outcomes if err is None and ident is not None]
+        first_err = next((err for _, err in outcomes if err is not None), None)
+        if first_err is not None:
+            raise first_err
     else:
         results = ordered_jobs(classify_chunk, range(0, len(unique_photos), batch_size))
     for identities in results:
