@@ -92,7 +92,7 @@ def get_ai_settings() -> dict[str, object]:
         "model": model,
         "base_url": base_url,
         "missing_message": missing_msg,
-        "timeout": float(os.getenv("AI_REQUEST_TIMEOUT_SECONDS", "60")),
+        "timeout": float(os.getenv("AI_REQUEST_TIMEOUT_SECONDS", "180" if provider == "gemini" else "60")),
         "max_retries": max(0, int(os.getenv("AI_MAX_RETRIES", "2"))),
         "temperature": float(os.getenv("AI_TEMPERATURE", "0.1")),
         "max_completion_tokens": int(os.getenv(

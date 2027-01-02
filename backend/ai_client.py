@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -16,6 +17,16 @@ from backend import config
 from backend.prompts import JSON_REPAIR_SYSTEM_PROMPT
 
 T = TypeVar("T", bound=BaseModel)
+logger = logging.getLogger(__name__)
+
+
+def _safe_provider_error_summary(exc: Exception, cfg: dict[str, Any]) -> str:
+    """Return a short key-redacted HTTP/provider error summary safe for logs."""
+    msg = str(exc or "").strip().replace("\n", " ")
+    secret = str(cfg.get("api_key") or "").strip()
+    if secret:
+        msg = msg.replace(secret, "<REDACTED>")
+    return msg[:220]
 
 
 Job = TypeVar("Job")
@@ -346,6 +357,16 @@ def call_json_completion(
             last_exc = exc
             status = getattr(exc, "status_code", None)
             last_status = int(status) if isinstance(status, int) else last_status
+            logger.warning(
+                "AI error on %s attempt %d/%d (%s, model=%s, HTTP=%s): %s",
+                stage_label,
+                attempt + 1,
+                max_retries + 1,
+                type(exc).__name__,
+                model,
+                last_status,
+                _safe_provider_error_summary(exc, cfg),
+            )
             otpm_limit = _extract_otpm_limit(exc)
             if otpm_limit and max_tokens > otpm_limit and attempt < max_retries:
                 # Groq rejected the request because max_completion_tokens exceeded OTPM; clamp and retry immediately.
@@ -401,6 +422,8 @@ def call_json_completion(
     reason = str(last_exc) if isinstance(last_exc, AIExtractionError) else type(last_exc).__name__
     if last_exc and _is_rate_limit_error(last_exc):
         reason = "provider rate limit reached"
+    elif last_status is not None and not isinstance(last_exc, AIExtractionError):
+        reason = f"{reason}, HTTP {last_status}"
     detail = f"{stage_label} failed after {attempt + 1} attempt(s) ({reason})."
     raise AIExtractionError(
         detail,

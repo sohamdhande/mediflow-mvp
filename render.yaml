@@ -22,7 +22,7 @@ services:
       - key: AI_IMAGES_PER_REQUEST
         value: "1"
       - key: AI_REQUEST_TIMEOUT_SECONDS
-        value: "60"
+        value: "180"
       - key: GEMINI_ESCALATION_MODEL
         value: ""
       - key: GEMINI_DENSE_ROW_THRESHOLD
