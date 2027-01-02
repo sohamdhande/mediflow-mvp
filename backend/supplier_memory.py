@@ -151,9 +151,46 @@ def apply_remembered_item_codes(conn: Any, supplier: dict[str, Any] | None, grou
     return filled
 
 
+def save_approved_layouts(conn: Any, group_id: str, username: str) -> int:
+    """Save clean, unambiguous page column layouts keyed by (supplier GSTIN, fingerprint)."""
+    from backend import column_mapper as mapper
+    from backend import db
+
+    header = conn.execute("SELECT supplier_gstin FROM invoice_headers WHERE group_id = ?", (group_id,)).fetchone()
+    if not header:
+        return 0
+    gstin = norm_gstin(header["supplier_gstin"])
+    if not gstin or not validate_gstin_checksum(gstin)[0]:
+        return 0
+    now = db.utc_now()
+    layouts_saved = 0
+    pages = conn.execute(
+        """SELECT p.identity_json, p.id FROM invoice_pages ip
+           JOIN uploaded_photos p ON p.id = ip.photo_id
+           WHERE ip.group_id = ? AND ip.role = 'invoice_page' AND p.is_duplicate_of IS NULL""",
+        (group_id,),
+    ).fetchall()
+    for p in pages:
+        ident = db.json_loads(p["identity_json"], {})
+        layout = ident.get("layout") if isinstance(ident, dict) else None
+        if not layout or not layout.get("titles") or not layout.get("keys") or not layout.get("fingerprint"):
+            continue
+        keys = layout["keys"]
+        if mapper.ambiguous(keys) or any(k not in mapper.CHOICES for k in keys) or "item_name" not in keys:
+            continue
+        if norm_gstin(ident.get("supplier_gstin")) and norm_gstin(ident.get("supplier_gstin")) != gstin:
+            continue
+        conn.execute(
+            """INSERT OR REPLACE INTO invoice_layouts (gstin, fingerprint, titles, mapping, confirmed_by, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (gstin, layout["fingerprint"], db.json_dumps(layout["titles"]), db.json_dumps(keys), username, now),
+        )
+        layouts_saved += 1
+    return layouts_saved
+
+
 def learn_from_approval(conn: Any, group_id: str, username: str) -> dict[str, Any]:
     """Persist confirmed supplier setup (profile, default template, column layouts, edited item codes)."""
-    from backend import column_mapper as mapper
     from backend import db
 
     group = conn.execute("SELECT * FROM invoice_groups WHERE id = ?", (group_id,)).fetchone()
@@ -198,29 +235,7 @@ def learn_from_approval(conn: Any, group_id: str, username: str) -> dict[str, An
             codes_learned += 1
 
     # Auto-save every clean, non-ambiguous page column layout matching this GSTIN.
-    layouts_saved = 0
-    pages = conn.execute(
-        """SELECT p.identity_json, p.id FROM invoice_pages ip
-           JOIN uploaded_photos p ON p.id = ip.photo_id
-           WHERE ip.group_id = ? AND ip.role = 'invoice_page' AND p.is_duplicate_of IS NULL""",
-        (group_id,),
-    ).fetchall()
-    for p in pages:
-        ident = db.json_loads(p["identity_json"], {})
-        layout = ident.get("layout") if isinstance(ident, dict) else None
-        if not layout or not layout.get("titles") or not layout.get("keys") or not layout.get("fingerprint"):
-            continue
-        keys = layout["keys"]
-        if mapper.ambiguous(keys) or any(k not in mapper.CHOICES for k in keys) or "item_name" not in keys:
-            continue
-        if norm_gstin(ident.get("supplier_gstin")) and norm_gstin(ident.get("supplier_gstin")) != gstin:
-            continue
-        conn.execute(
-            """INSERT OR REPLACE INTO invoice_layouts (gstin, fingerprint, titles, mapping, confirmed_by, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (gstin, layout["fingerprint"], db.json_dumps(layout["titles"]), db.json_dumps(keys), username, now),
-        )
-        layouts_saved += 1
+    layouts_saved = save_approved_layouts(conn, group_id, username)
 
     tpl_name = None
     if tpl_id:

@@ -1139,12 +1139,15 @@ def approve_group_route(
                 (db.new_id("apr"), group_id, user["username"], payload.notes, now),
             )
             conn.execute("UPDATE invoice_groups SET status = 'approved', updated_at = ? WHERE id = ?", (now, group_id))
-            if payload.remember_supplier:
-                if user.get("role") == "admin":
-                    from backend.supplier_memory import learn_from_approval
+            if user.get("role") == "admin":
+                from backend.supplier_memory import learn_from_approval, save_approved_layouts
+                if payload.remember_supplier:
                     learned = learn_from_approval(conn, group_id, user["username"])
                 else:
-                    learned = {"learned": False, "reason": "Only admins can update shared supplier memory."}
+                    saved_n = save_approved_layouts(conn, group_id, user["username"])
+                    learned = {"learned": saved_n > 0, "layouts_saved": saved_n}
+            elif payload.remember_supplier:
+                learned = {"learned": False, "reason": "Only admins can update shared supplier memory."}
     # Keep newly discovered issues visible even when approval was declined.
     if not has_rows:
         raise HTTPException(409, "Invoice has no medicine rows.")

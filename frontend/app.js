@@ -924,25 +924,39 @@ function renderInvoiceLayouts(g) {
     ' corrections</summary>' + updates.join('') + '</details>';
   if (['approved','exported','cancelled'].includes(g.status)) return;
   const names = {trade_unit:'Unit trade price (PTR and rate)', rate_pts:'Rate and PTS',
-    gross:'Gross line amount', ignore:'Ignore column'};
+    gross:'Gross line amount', mfg_exp:'Mfg & Expiry dates (combined)',
+    qty_free:'Paid + Free quantity (combined)', ignore:'Ignore column'};
   for (const page of grids) {
     const layout = page.identity.layout;
-    const count = layout.unresolved.length;
-    const selectors = layout.titles.map((title, index) => {
-      const selected = layout.unresolved.includes(index) ? null : layout.keys[index];
+    const unresolvedSet = new Set(layout.unresolved || []);
+    const count = unresolvedSet.size;
+    const renderSelect = (title, index) => {
+      const selected = unresolvedSet.has(index) ? null : layout.keys[index];
       const options = (g.layout_choices || []).map(key =>
         '<option value="' + escapeHtml(key) + '"' + (selected === key ? ' selected' : '') + '>' +
         escapeHtml(names[key] || key.replaceAll('_',' ')) + '</option>').join('');
+      const sampleList = Array.isArray(layout.samples?.[index]) && layout.samples[index].length
+        ? layout.samples[index]
+        : (layout.sample?.[index] ? [layout.sample[index]] : []);
+      const sampleText = sampleList.length ? sampleList.join(' · ') : 'Blank in sample rows';
       return '<label class="column-choice"><span>' + (index+1) + '. ' + escapeHtml(title || 'Untitled') +
-        '<small>' + escapeHtml(layout.sample[index] || 'Blank in first row') + '</small></span>' +
-        '<select required><option value="">Choose field</option>' + options + '</select></label>';
-    }).join('');
+        '<small>' + escapeHtml(sampleText) + '</small></span>' +
+        '<select data-col-index="' + index + '" required><option value="">Choose field</option>' + options + '</select></label>';
+    };
+    const body = count
+      ? layout.titles.map((t, i) => unresolvedSet.has(i) ? renderSelect(t, i) : '').join('')
+        + (layout.titles.length > count
+          ? `<details class="auto-mapped-cols"><summary>Auto-mapped columns (${layout.titles.length - count})</summary>`
+            + layout.titles.map((t, i) => unresolvedSet.has(i) ? '' : renderSelect(t, i)).join('')
+            + '</details>'
+          : '')
+      : layout.titles.map(renderSelect).join('');
     host.innerHTML += `<details ${count ? 'open' : ''}><summary>Page ${page.page_order} · ${count ?
       count + (count === 1 ? ' column to check' : ' columns to check') : layout.confirmed ? 'Confirmed columns' : 'Check column mapping'}</summary>
       <form data-layout-photo="${escapeHtml(page.id)}">
-        <p class="muted small">Match each heading to a field using the first product as a sample. Changes apply to this page.</p>
+        <p class="muted small">${count ? 'Only the unsure column(s) are shown below with sample values. Auto-mapped columns stay collapsed.' : 'Match each heading to a field using sample values from the column. Changes apply to this page.'}</p>
         ${layout.section_totals?.length ? '<p>' + layout.section_totals.length + ' section subtotals excluded after matching quantities and amounts.</p>' : ''}
-        ${selectors}
+        ${body}
         <label class="layout-consent"${state.isAdmin ? '' : ' hidden'}><input type="checkbox" name="remember"> Remember for this GSTIN and identical headings on future scans</label>
         <button class="button button-secondary" type="submit">Apply columns</button>
       </form></details>`;
@@ -1038,11 +1052,24 @@ function renderSelectedGroup() {
   $('warningsCard').hidden = !openIssues.length;
   const issueRow = iss => {
     const conflict = iss.code === 'OCR_AI_CONFLICT';
+    const rowConflict = iss.code === 'OCR_ROW_CONFLICT' && Boolean(iss.item_id && iss.field);
+    const ocrVal = rowConflict ? ocr?.row_evidence?.[iss.item_id]?.disputes?.[iss.field] : null;
+    const aiVal = rowConflict ? g.items?.find(it => it.id === iss.item_id)?.[iss.field] : null;
+    const shortNameFragment = Boolean(
+      rowConflict && iss.field === 'item_name' && ocrVal && aiVal
+      && String(ocrVal).trim().split(/\s+/).length === 1
+      && String(aiVal).trim().split(/\s+/).length >= 3
+    );
     const canEdit = !conflict && (iss.item_id || HEADER_FIELDS.some(([key]) => key === iss.field));
     const blocking = iss.requires_correction || conflict;
     const reread = g.row_checks?.[iss.item_id]?.values?.[iss.field];
     const crop = ocr?.row_evidence?.[iss.item_id] ?
       `<a class="row-source" href="/api/items/${iss.item_id}/source" target="_blank" rel="noopener">View printed row ↗</a>` : '';
+    const keepOcrBtn = (rowConflict && ocrVal && !shortNameFragment)
+      ? `<button type="button" class="button button-secondary button-sm" data-use-row-ocr="${escapeHtml(iss.item_id)}" data-field="${escapeHtml(iss.field)}" data-ocr-value="${escapeHtml(ocrVal)}" title="Replace with OCR: ${escapeHtml(ocrVal)}">Keep OCR</button>`
+      : '';
+    const ackLabel = rowConflict ? 'Keep AI' : 'Confirm';
+    const ackTitle = (rowConflict && aiVal != null && aiVal !== '') ? ` title="Keep AI value: ${escapeHtml(aiVal)}"` : '';
     return `<div class="issue-row ${iss.severity}">
       <span class="tag ${blocking ? 'tag-red' : 'tag-amber'}">${blocking ? 'Fix' : 'Review'}</span>
       <span class="issue-msg">${escapeHtml(iss.message)}
@@ -1050,8 +1077,9 @@ function renderSelectedGroup() {
       ${canEdit ? `<button type="button" class="row-edit" data-edit-issue="${iss.id}">Edit</button>` : ''}
       ${iss.code === 'UNMAPPED_COLUMNS' ? '<button type="button" class="row-edit" data-map-columns>Match columns</button>' : ''}
       ${iss.code === 'MISSING_PAGES' ? '<button type="button" class="row-edit" data-rescan>Add missing page</button>' : ''}
+      ${keepOcrBtn}
       ${conflict ? `<button type="button" class="button button-secondary button-sm" data-review-field="${escapeHtml(iss.field)}">Compare values</button>` :
-        blocking ? '' : `<button class="button button-secondary button-sm" data-ack-issue="${iss.id}" type="button">Confirm</button>`}
+        blocking ? '' : `<button class="button button-secondary button-sm" data-ack-issue="${iss.id}" type="button"${ackTitle}>${ackLabel}</button>`}
     </div>`;
   };
   $('warningList').innerHTML = [...groups].map(([topic, issues]) => {
@@ -1661,7 +1689,10 @@ function wireEvents() {
     try {
       await apiFetch(`/api/groups/${group.id}/layouts/${page.id}`, {
         method: 'PUT', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({keys: [...form.querySelectorAll('select')].map(s => s.value),
+        body: JSON.stringify({
+          keys: [...form.querySelectorAll('select')]
+            .sort((a, b) => Number(a.dataset.colIndex ?? 0) - Number(b.dataset.colIndex ?? 0))
+            .map(s => s.value),
           fingerprint: page.identity.layout.fingerprint, remember: form.elements.remember.checked,
           updated_at: group.updated_at}),
       });
@@ -1800,8 +1831,30 @@ function wireEvents() {
       }
       return;
     }
+    const useRowOcr = e.target.closest('[data-use-row-ocr]');
+    if (useRowOcr) {
+      const itemId = useRowOcr.dataset.useRowOcr;
+      const field = useRowOcr.dataset.field;
+      const value = useRowOcr.dataset.ocrValue;
+      useRowOcr.disabled = true;
+      try {
+        await apiFetch(`/api/items/${itemId}`, {
+          method: 'PATCH',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({[field]: value}),
+        });
+        await refreshSessionAndGroup();
+        toast('Kept OCR value.');
+      } catch (err) {
+        useRowOcr.disabled = false;
+        toast(err.message);
+      }
+      return;
+    }
     const btn = e.target.closest('[data-ack-issue]'); if (!btn) return;
-    try { await apiFetch(`/api/issues/${btn.dataset.ackIssue}/acknowledge`, {method: 'POST'}); await refreshSessionAndGroup(); toast('Warning confirmed.'); } catch (err) { toast(err.message); }
+    btn.disabled = true;
+    try { await apiFetch(`/api/issues/${btn.dataset.ackIssue}/acknowledge`, {method: 'POST'}); await refreshSessionAndGroup(); toast('Warning confirmed.'); }
+    catch (err) { btn.disabled = false; toast(err.message); }
   });
   $('verifyEvidenceBtn')?.addEventListener('click', async () => {
     const g = getSelectedGroup(); if (!g) return;

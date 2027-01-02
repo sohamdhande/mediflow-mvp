@@ -166,11 +166,13 @@ test('mobile review groups repeated checks, labels quantities and offers the OCR
 test('unmapped columns expand safely and partial exports remain visible', () => {
   const {run,elements} = ui();
   run(`renderInvoiceLayouts({status:'review',pages:[{id:'p',role:'invoice_page',page_order:1,
-    identity:{layout:{unresolved:[0],titles:['<Qty>'],keys:[null],sample:['<x>']}}}],
-    layout_choices:['paid_quantity','ignore'],missing_pages:[2]})`);
+    identity:{layout:{unresolved:[0],titles:['<Qty>','Batch'],keys:[null,'batch_number'],sample:['<x>','B1'],samples:[['<x>','4'],['B1','B2']]}}}],
+    layout_choices:['paid_quantity','batch_number','ignore'],missing_pages:[2]})`);
   const markup = elements.invoiceLayouts.innerHTML;
   assert.match(markup,/&lt;Qty&gt;/);
-  assert.match(markup,/&lt;x&gt;/);
+  assert.match(markup,/&lt;x&gt; · 4/);
+  assert.match(markup,/Auto-mapped columns \(1\)/);
+  assert.match(markup,/data-col-index="0"/);
   assert.match(markup,/details open/);
   assert.match(markup,/1 column to check/);
   assert.match(markup,/PARTIAL/);
@@ -257,4 +259,40 @@ test('logout keeps device backup unless server confirms persistent storage', asy
   await loginEls.loginForm.submit({preventDefault() {}});
   assert.equal(ss.getItem('mediflow_vault_kept'), null);
   assert.deepEqual(redirects, ['/']);
+});
+
+test('OCR_ROW_CONFLICT shows Keep OCR and Keep AI actions and omits Keep OCR on 1-word fragments', async () => {
+  const {run, elements} = ui();
+  await run(`(async()=>{
+    apiFetch = async () => ({evidence: []});
+    openSession({id:'s1',photo_count:1,groups:[{
+      id:'g1', status:'review', header:{},
+      ocr_summary:{row_evidence:{
+        r1:{disputes:{item_name:'MED B TAB 15'}},
+        r2:{disputes:{item_name:'SHORT'}},
+      }},
+      items:[
+        {id:'r1', item_name:'MED A TAB 15', row_status:'review'},
+        {id:'r2', item_name:'FULL NAME 500 MG', row_status:'review'},
+      ],
+      issues:[
+        {id:'i1', code:'OCR_ROW_CONFLICT', severity:'review', category:'medicine', item_id:'r1', field:'item_name', message:'Check r1'},
+        {id:'i2', code:'OCR_ROW_CONFLICT', severity:'review', category:'medicine', item_id:'r2', field:'item_name', message:'Check r2'},
+      ],
+    }]});
+  })()`);
+  const html = elements.warningList.innerHTML;
+  assert.match(html, /data-use-row-ocr="r1"/);
+  assert.match(html, /data-ocr-value="MED B TAB 15"/);
+  assert.match(html, /Keep OCR/);
+  assert.match(html, /Keep AI/);
+  assert.doesNotMatch(html, /data-use-row-ocr="r2"/);
+
+  // Clicking Keep OCR calls PATCH /api/items/r1 with the OCR string.
+  await run(`globalThis.__calls = [];
+    refreshSessionAndGroup = async () => {};
+    apiFetch = async (url, opts) => { globalThis.__calls.push([url, JSON.parse(opts.body)]); return {}; };`);
+  const btn = {dataset: {useRowOcr: 'r1', field: 'item_name', ocrValue: 'MED B TAB 15'}, disabled: false};
+  await elements.warningList.handlers.click({target: {closest: sel => sel === '[data-use-row-ocr]' ? btn : null}});
+  assert.equal(JSON.stringify(run('globalThis.__calls')), JSON.stringify([['/api/items/r1', {item_name: 'MED B TAB 15'}]]));
 });
