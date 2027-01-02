@@ -229,6 +229,167 @@ def _clear_repeated_rate(row, grid, cells, keys):
         del row["discount_amount"]
 
 
+_FREE_SCHEME_RE = re.compile(r"\b(?:free|bonus|scheme|sch\.?|foc)\b|\b\d{1,3}\s*\+\s*\d{1,3}\b", re.I)
+_QTY_TOL = Decimal("0.001")
+_MONEY_TOL = Decimal("0.02")
+
+
+def has_free_or_scheme_cue(headers, keys, rows, warnings=()) -> bool:
+    """Return True if any heading, row field, or warning suggests free/bonus/scheme stock."""
+    if keys and "bonus_quantity" in keys:
+        return True
+    if any(_FREE_SCHEME_RE.search(str(h or "")) for h in (headers or ())):
+        return True
+    for w in warnings or ():
+        if _FREE_SCHEME_RE.search(str(w or "")):
+            return True
+    for row in rows or ():
+        if str(row.get("bonus_quantity") or "").strip():
+            return True
+        for key in ("item_name", "pack"):
+            if _FREE_SCHEME_RE.search(str(row.get(key) or "")):
+                return True
+        for w in row.get("warnings") or ():
+            if _FREE_SCHEME_RE.search(str(w or "")):
+                return True
+    return False
+
+
+def line_math_agrees(row: dict, qty: Decimal) -> bool:
+    """Verify qty * billing_rate - discount agrees with taxable_value or net_amount."""
+    rate = to_decimal(row.get("billing_rate"))
+    if qty <= 0 or rate is None or rate <= 0:
+        return False
+    gross = qty * rate
+    disc = to_decimal(row.get("discount_amount"))
+    if disc is None:
+        disc_pct = to_decimal(row.get("discount_percent")) or Decimal("0")
+        disc = gross * disc_pct / Decimal("100")
+    expected = gross - disc
+    tax = sum((to_decimal(row.get(f"{t}_amount")) or Decimal("0")) for t in ("cgst", "sgst", "igst"))
+    taxable = to_decimal(row.get("taxable_value"))
+    net = to_decimal(row.get("net_amount"))
+    if taxable is not None and abs(expected - taxable) <= _MONEY_TOL:
+        return True
+    if net is not None and (
+        abs(expected - net) <= _MONEY_TOL
+        or (tax > 0 and abs(expected + tax - net) <= _MONEY_TOL)
+    ):
+        return True
+    return False
+
+
+def _header_totals_agree(rows: list[dict], header: dict) -> bool:
+    if not rows:
+        return False
+    taxable_total = to_decimal(header.get("taxable_total"))
+    inv_total = to_decimal(header.get("invoice_total"))
+    if taxable_total is not None:
+        vals = [to_decimal(r.get("taxable_value")) for r in rows]
+        if None not in vals and abs(sum(vals, Decimal("0")) - taxable_total) <= _MONEY_TOL:
+            return True
+    if inv_total is not None:
+        nets = [to_decimal(r.get("net_amount")) for r in rows]
+        if None not in nets:
+            sum_net = sum(nets, Decimal("0"))
+            round_off = to_decimal(header.get("round_off")) or Decimal("0")
+            footer_tax = sum((to_decimal(header.get(f"{t}_total")) or Decimal("0")) for t in ("cgst", "sgst", "igst"))
+            tol = _MONEY_TOL if header.get("round_off") else Decimal("0.50")
+            if abs(sum_net + round_off - inv_total) <= tol or abs(sum_net + footer_tax + round_off - inv_total) <= tol:
+                return True
+    return False
+
+
+def can_promote_invoice_quantity(
+    row: dict,
+    *,
+    has_layout_headers: bool,
+    has_free_scheme: bool,
+    printed_quantity_ok: bool | None,
+    header_totals_ok: bool,
+) -> bool:
+    """Only copy invoice_quantity into paid_quantity under strict safety proof."""
+    if str(row.get("paid_quantity") or "").strip():
+        return False
+    if not has_layout_headers or has_free_scheme:
+        return False
+    inv_qty = to_decimal(row.get("invoice_quantity"))
+    if inv_qty is None or inv_qty <= 0:
+        return False
+    if not line_math_agrees(row, inv_qty):
+        return False
+    if printed_quantity_ok is not None:
+        return printed_quantity_ok
+    return header_totals_ok
+
+
+def promote_group_quantities(conn, group_id: str) -> int:
+    """Promote invoice_quantity -> paid_quantity for non-edited rows in a complete grid group."""
+    from backend.grouping import detect_missing_pages
+    import json as _json
+
+    pages = [
+        dict(r, identity=_json.loads(r["identity_json"] or "{}"))
+        for r in conn.execute(
+            """SELECT ip.page_order, ip.printed_page_number, ip.printed_total_pages, ip.role, p.identity_json, p.is_duplicate_of
+               FROM invoice_pages ip JOIN uploaded_photos p ON p.id=ip.photo_id
+               WHERE ip.group_id=? ORDER BY ip.page_order ASC""",
+            (group_id,),
+        ).fetchall()
+    ]
+    grow = conn.execute("SELECT expected_total_pages, status FROM invoice_groups WHERE id=?", (group_id,)).fetchone()
+    if not grow or grow["status"] in ("approved", "exported", "cancelled"):
+        return 0
+    if detect_missing_pages(pages, grow["expected_total_pages"]):
+        return 0
+    if conn.execute(
+        "SELECT 1 FROM extraction_batches WHERE group_id=? AND status IN ('pending','running','failed')",
+        (group_id,),
+    ).fetchone():
+        return 0
+    hrow = conn.execute("SELECT * FROM invoice_headers WHERE group_id=?", (group_id,)).fetchone()
+    header = dict(hrow) if hrow else {}
+    raw_items = [
+        dict(r, warnings=_json.loads(r["row_warnings_json"] or "[]"))
+        for r in conn.execute("SELECT * FROM medicine_items WHERE group_id=?", (group_id,)).fetchall()
+    ]
+    if not raw_items:
+        return 0
+    invoice_pages = [p for p in pages if p.get("role") == "invoice_page" and not p.get("is_duplicate_of")]
+    headers = [t for p in invoice_pages for t in ((p["identity"].get("layout") or {}).get("titles") or ())]
+    keys = [k for p in invoice_pages for k in ((p["identity"].get("layout") or {}).get("keys") or ())]
+    page_warnings = [w for p in invoice_pages for w in (p["identity"].get("warnings") or ())]
+    if not headers or has_free_or_scheme_cue(headers, keys, raw_items, page_warnings):
+        return 0
+    expected_pqs = {to_decimal(p["identity"].get("printed_quantity")) for p in invoice_pages} - {None}
+    printed_qty_ok: bool | None = None
+    if expected_pqs:
+        eff_qtys = [to_decimal(r.get("paid_quantity") or r.get("invoice_quantity")) for r in raw_items]
+        printed_qty_ok = (
+            len(expected_pqs) == 1
+            and None not in eff_qtys
+            and abs(sum(eff_qtys, Decimal("0")) - next(iter(expected_pqs))) <= _QTY_TOL
+        )
+    header_totals_ok = _header_totals_agree(raw_items, header)
+    promoted = 0
+    for row in raw_items:
+        if row.get("manually_edited"):
+            continue
+        if can_promote_invoice_quantity(
+            row,
+            has_layout_headers=True,
+            has_free_scheme=False,
+            printed_quantity_ok=printed_qty_ok,
+            header_totals_ok=header_totals_ok,
+        ):
+            conn.execute(
+                "UPDATE medicine_items SET paid_quantity=? WHERE id=? AND manually_edited=0 AND (paid_quantity IS NULL OR TRIM(paid_quantity)='')",
+                (row["invoice_quantity"], row["id"]),
+            )
+            promoted += 1
+    return promoted
+
+
 def convert(grid: TableGridResponse, keys: list) -> SinglePageResponse:
     if len(keys) != len(grid.table_headers) or any(k is not None and k not in CHOICES for k in keys):
         raise ValueError("Invalid invoice column mapping")
@@ -260,10 +421,10 @@ def convert(grid: TableGridResponse, keys: list) -> SinglePageResponse:
                 row.setdefault("billing_rate", price)
         if not row.get("billing_rate") and row.get("pts"):
             row["billing_rate"] = row["pts"]
-        qty = row.get("paid_quantity") or row.get("invoice_quantity")
-        if qty and (not row.get("bonus_quantity") or to_decimal(row["bonus_quantity"]) == 0):
-            row.setdefault("paid_quantity", qty)
-            row.setdefault("invoice_quantity", qty)
+        paid_val = row.get("paid_quantity")
+        qty = paid_val or row.get("invoice_quantity")
+        if paid_val and (not row.get("bonus_quantity") or to_decimal(row["bonus_quantity"]) == 0):
+            row.setdefault("invoice_quantity", paid_val)
         _separate_dates(row, keys)
         _clear_repeated_rate(row, grid, cells, keys)
         gross = row.pop("gross", None)
@@ -274,6 +435,21 @@ def convert(grid: TableGridResponse, keys: list) -> SinglePageResponse:
         if "net_amount" not in keys and row.get("taxable_value"):
             row["net_amount"] = row["taxable_value"]
         rows.append(ExtractedMedicineRow(**row, source_page=1, warnings=warnings))
+    # Only promote invoice_quantity -> paid_quantity for single-page grids with zero free/scheme cues
+    # and verified line + header totals. Multi-page bills are checked once assembled.
+    if grid.total_pages in (None, 1) and rows:
+        row_dicts = [r.model_dump() for r in rows]
+        if not has_free_or_scheme_cue(grid.table_headers, keys, row_dicts, grid.warnings):
+            hdr_ok = _header_totals_agree(row_dicts, grid.header.model_dump())
+            for item_obj, rdict in zip(rows, row_dicts):
+                if can_promote_invoice_quantity(
+                    rdict,
+                    has_layout_headers=bool(grid.table_headers),
+                    has_free_scheme=False,
+                    printed_quantity_ok=None,
+                    header_totals_ok=hdr_ok,
+                ):
+                    item_obj.paid_quantity = item_obj.invoice_quantity
     count = grid.printed_row_count
     if skipped and count == len(grid.rows):
         count -= skipped

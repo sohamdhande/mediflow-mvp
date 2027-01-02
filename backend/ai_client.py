@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from typing import Any, Callable, Iterable, Iterator, TypeVar
 
@@ -22,19 +23,60 @@ Result = TypeVar("Result")
 
 # Shared by sessions, single-batch retries and the legacy endpoint. No database
 # transaction is held while waiting for a worker or for the provider.
+MAX_INLINE_RETRY_SECONDS = 2.0
+MAX_RATE_LIMIT_WAIT_SECONDS = 75.0
+MAX_SCHEDULED_RATE_RETRIES = 2
 _workers = ThreadPoolExecutor(max_workers=config.AI_MAX_CONCURRENCY, thread_name_prefix="mediflow-ai")
 
 
 def ordered_jobs(fn: Callable[[Job], Result], jobs: Iterable[Job]) -> list[Result]:
-    futures = [_workers.submit(fn, job) for job in jobs]
+    job_list = list(jobs)
+    if not job_list:
+        return []
+    outcomes: list[Future[Result]] = [Future() for _ in job_list]
+    timers: list[threading.Timer] = []
+    lock = threading.Lock()
+    cancelled = threading.Event()
+
+    def submit_job(idx: int, job: Job, retries: int) -> None:
+        if cancelled.is_set():
+            return
+        fut = _workers.submit(fn, job)
+
+        def on_done(done_fut: Future[Result]) -> None:
+            if cancelled.is_set() or outcomes[idx].done():
+                return
+            exc = done_fut.exception()
+            if (
+                isinstance(exc, AIExtractionError)
+                and exc.retryable
+                and exc.retry_after_seconds is not None
+                and 0 < exc.retry_after_seconds <= MAX_RATE_LIMIT_WAIT_SECONDS
+                and retries < MAX_SCHEDULED_RATE_RETRIES
+            ):
+                # Wait off the worker pool so other jobs can run during provider rate limits.
+                timer = threading.Timer(exc.retry_after_seconds, submit_job, args=(idx, job, retries + 1))
+                timer.daemon = True
+                with lock:
+                    timers.append(timer)
+                timer.start()
+                return
+            if exc is not None:
+                outcomes[idx].set_exception(exc)
+            else:
+                outcomes[idx].set_result(done_fut.result())
+
+        fut.add_done_callback(on_done)
+
+    for idx, job in enumerate(job_list):
+        submit_job(idx, job, 0)
     try:
-        return [future.result() for future in futures]
+        return [future.result() for future in outcomes]
     finally:
-        # Never close the shared HTTP client under a still-running request.
-        for future in futures:
-            future.cancel()
-        if futures:
-            wait(futures)
+        cancelled.set()
+        with lock:
+            for t in timers:
+                t.cancel()
 
 
 @contextmanager
@@ -54,10 +96,24 @@ def client_scope(client: Any = None, cfg: dict[str, Any] | None = None) -> Itera
 class AIExtractionError(RuntimeError):
     """Structured error raised when an AI stage fails after retries."""
 
-    def __init__(self, message: str, *, retryable: bool = True, raw_text: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = True,
+        raw_text: str | None = None,
+        http_status: int | None = None,
+        finish_reason: str | None = None,
+        attempt_count: int | None = None,
+        retry_after_seconds: float | None = None,
+    ):
         super().__init__(message)
         self.retryable = retryable
         self.raw_text = raw_text
+        self.http_status = http_status
+        self.finish_reason = finish_reason
+        self.attempt_count = attempt_count
+        self.retry_after_seconds = retry_after_seconds
 
 
 def _strip_json_fences(text: str) -> str:
@@ -162,7 +218,10 @@ def call_json_completion(
 
     last_exc: Exception | None = None
     last_raw: str | None = None
+    last_status: int | None = None
+    last_finish: str | None = None
     attempt = 0
+    retried_truncation = False
     effort_override: str | None = cfg.get("effort_override")
 
     while True:
@@ -180,17 +239,35 @@ def call_json_completion(
             )
             choice = response.choices[0] if response.choices else None
             content = choice.message.content if choice and choice.message else None
-            if getattr(choice, "finish_reason", None) == "length":
-                # On Gemini Flash with thinking enabled, retry once without thinking before failing.
-                if cfg.get("provider") == "gemini" and gen_opts.get("reasoning_effort") not in (None, "none"):
-                    effort_override = "none"
-                    continue
+            last_finish = getattr(choice, "finish_reason", None) if choice else None
+            if last_finish == "length":
+                # Auto-retry truncation once on Gemini by dropping thinking or raising completion cap.
+                if not retried_truncation and cfg.get("provider") == "gemini":
+                    if gen_opts.get("reasoning_effort") not in (None, "none"):
+                        retried_truncation = True
+                        effort_override = "none"
+                        continue
+                    if max_retries > 0 and max_tokens < 24576:
+                        retried_truncation = True
+                        max_tokens = min(24576, max_tokens * 2)
+                        continue
                 setting = {"zai": "ZAI_MAX_COMPLETION_TOKENS", "nvidia": "NVIDIA_MAX_COMPLETION_TOKENS", "gemini": "GEMINI_MAX_COMPLETION_TOKENS"}.get(
                     cfg.get("provider"), "AI_MAX_COMPLETION_TOKENS"
                 )
-                raise AIExtractionError(f"Output truncated. Check {setting} and provider limits.", retryable=False, raw_text=content)
+                raise AIExtractionError(
+                    f"Output truncated. Check {setting} and provider limits.",
+                    retryable=False,
+                    raw_text=content,
+                    finish_reason="length",
+                    attempt_count=attempt + 1,
+                )
             if not content:
-                raise AIExtractionError(f"Empty AI response during {stage_label}.", retryable=True)
+                raise AIExtractionError(
+                    f"Empty AI response during {stage_label}.",
+                    retryable=True,
+                    finish_reason=last_finish,
+                    attempt_count=attempt + 1,
+                )
 
             last_raw = content
             cleaned = _strip_json_fences(content)
@@ -214,7 +291,7 @@ def call_json_completion(
                 "attempt_count": attempt + 1,
                 "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0,
                 "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0,
-                "finish_reason": getattr(choice, "finish_reason", None) if choice else None,
+                "finish_reason": last_finish,
                 "raw_json": parsed_json,
             }
             return validated, meta
@@ -223,12 +300,14 @@ def call_json_completion(
                 raise
             last_exc = exc
             if attempt < max_retries:
-                time.sleep(min(8.0, 0.8 * (2 ** attempt)))
+                time.sleep(min(MAX_INLINE_RETRY_SECONDS, 0.8 * (2 ** attempt)))
                 attempt += 1
                 continue
             break
         except Exception as exc:
             last_exc = exc
+            status = getattr(exc, "status_code", None)
+            last_status = int(status) if isinstance(status, int) else last_status
             otpm_limit = _extract_otpm_limit(exc)
             if otpm_limit and max_tokens > otpm_limit and attempt < max_retries:
                 # Groq rejected the request because max_completion_tokens exceeded OTPM; clamp and retry immediately.
@@ -236,18 +315,39 @@ def call_json_completion(
                 attempt += 1
                 continue
             is_rl = _is_rate_limit_error(exc)
-            status = getattr(exc, "status_code", None)
             if isinstance(status, int) and 400 <= status < 500 and status not in (408, 409, 429):
-                raise AIExtractionError(f"Provider rejected {stage_label} (HTTP {status}). Check model, credentials and request limits.", retryable=False) from exc
+                raise AIExtractionError(
+                    f"Provider rejected {stage_label} (HTTP {status}). Check model, credentials and request limits.",
+                    retryable=False,
+                    http_status=last_status,
+                    attempt_count=attempt + 1,
+                ) from exc
+            if is_rl:
+                suggested = _extract_retry_after_seconds(exc)
+                if suggested is not None and suggested > MAX_RATE_LIMIT_WAIT_SECONDS:
+                    raise AIExtractionError(
+                        f"Provider rate limit. Retry in {suggested:.0f} seconds.",
+                        retryable=True,
+                        http_status=last_status or 429,
+                        attempt_count=attempt + 1,
+                    ) from exc
+                delay = (suggested + 0.5) if suggested is not None else min(MAX_RATE_LIMIT_WAIT_SECONDS, 12.0 * (attempt + 1))
+                # Never sleep for tens of seconds while holding a worker thread.
+                if delay > MAX_INLINE_RETRY_SECONDS:
+                    raise AIExtractionError(
+                        f"Provider rate limit reached during {stage_label}. Retry scheduled in {delay:.0f}s.",
+                        retryable=True,
+                        http_status=last_status or 429,
+                        attempt_count=attempt + 1,
+                        retry_after_seconds=delay,
+                    ) from exc
+                if attempt < max_retries:
+                    time.sleep(delay)
+                    attempt += 1
+                    continue
+                break
             if attempt < max_retries:
-                if is_rl:
-                    suggested = _extract_retry_after_seconds(exc)
-                    if suggested is not None and suggested > 75:
-                        raise AIExtractionError(f"Provider rate limit. Retry in {suggested:.0f} seconds.") from exc
-                    delay = (suggested + 0.5) if suggested is not None else min(75.0, 12.0 * (attempt + 1))
-                else:
-                    delay = min(15.0, 1.0 * (2 ** attempt))
-                time.sleep(delay)
+                time.sleep(min(MAX_INLINE_RETRY_SECONDS, 1.0 * (2 ** attempt)))
                 attempt += 1
                 continue
             break
@@ -257,7 +357,14 @@ def call_json_completion(
     if last_exc and _is_rate_limit_error(last_exc):
         reason = "provider rate limit reached"
     detail = f"{stage_label} failed after {attempt + 1} attempt(s) ({reason})."
-    raise AIExtractionError(detail, retryable=True, raw_text=last_raw) from last_exc
+    raise AIExtractionError(
+        detail,
+        retryable=True,
+        raw_text=last_raw,
+        http_status=last_status,
+        finish_reason=last_finish,
+        attempt_count=attempt + 1,
+    ) from last_exc
 
 
 def _repair_json(client: Any, cfg: dict[str, Any], broken_text: str, max_tokens: int) -> dict[str, Any]:

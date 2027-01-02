@@ -130,13 +130,17 @@ def _priority_key(item, issues_by_item):
     return (0 if has_error else 1, 0 if numeric_or_id else 1, item.get("source_page") or 9999, item.get("item_order") or 0)
 
 
+def effective_reread_limit(cfg: dict | None) -> int:
+    """Return the configured per-invoice focused reread cap without expanding by page count."""
+    return max(0, int((cfg or {}).get("row_rereads", 0)))
+
+
 def check_rows(gid, client, cfg):
     from backend.pipeline import _validate_in_conn
-    base_limit = max(0, int(cfg.get("row_rereads", 0)))
+    limit = effective_reread_limit(cfg)
     group = db.get_group_detail(gid)
-    if not base_limit or not group or group["approvals"] or group["status"] not in ("review", "error"):
+    if not limit or not group or group["approvals"] or group["status"] not in ("review", "error"):
         return
-    limit = min(8, max(base_limit, len(group["pages"])))
     evidence = (group.get("ocr_summary") or {}).get("row_evidence", {})
     pages = {p["id"]: p for p in group["pages"]}
     issues_by_item: dict[str, list[dict]] = {}

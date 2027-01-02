@@ -156,7 +156,7 @@ def validate_group(
                 code="MISSING_PAGES",
                 severity="review",
                 category="completeness",
-                message=f"Missing invoice page(s): {', '.join(str(p) for p in missing_pages)}. Confirm to approve this partial bill, or rescan all pages together.",
+                message=f"Missing invoice page(s): {', '.join(str(p) for p in missing_pages)}. Add the missing page(s) and rescan all pages of this bill together, or confirm to approve as a partial bill.",
             )
         )
 
@@ -526,20 +526,49 @@ def validate_group(
         sgst_amt = to_decimal(item.get("sgst_amount")) or Decimal("0")
         igst_amt = to_decimal(item.get("igst_amount")) or Decimal("0")
         net_amt = to_decimal(item.get("net_amount"))
+        both_gst = (cgst_amt > 0 or sgst_amt > 0) and igst_amt > 0
+        if both_gst:
+            item_issues.append(_issue(
+                code="BOTH_INTRA_AND_INTER_TAX",
+                severity="error",
+                category="financial",
+                item_id=item["id"],
+                field="igst_amount",
+                message=f"{label} has both CGST/SGST ({cgst_amt + sgst_amt:.2f}) and IGST ({igst_amt:.2f}). A GST line cannot use both intra-state and inter-state tax.",
+            ))
 
-        # Many Indian pharma invoices calculate GST on net_amount (post-discount, pre-GST)
+        # Many Indian pharma invoices calculate GST on net_amount or (taxable - discount)
         # while an extraction may capture gross pre-discount value in taxable_value.
         tax_base = taxable
-        if taxable is not None and net_amt is not None and abs(taxable - net_amt) > MONEY_TOLERANCE:
-            sample_matches_net = any(
-                (r := to_decimal(item.get(f"{t}_rate"))) is not None
-                and (a := to_decimal(item.get(f"{t}_amount"))) is not None
-                and abs((net_amt * r / 100) - a) <= MONEY_TOLERANCE
-                and abs((taxable * r / 100) - a) > MONEY_TOLERANCE
-                for t in ("cgst", "sgst", "igst")
-            )
-            if sample_matches_net:
-                tax_base = net_amt
+        if taxable is not None and not both_gst:
+            if net_amt is not None and abs(taxable - net_amt) > MONEY_TOLERANCE:
+                sample_matches_net = any(
+                    (r := to_decimal(item.get(f"{t}_rate"))) is not None
+                    and (a := to_decimal(item.get(f"{t}_amount"))) is not None
+                    and abs((net_amt * r / 100) - a) <= MONEY_TOLERANCE
+                    and abs((taxable * r / 100) - a) > MONEY_TOLERANCE
+                    for t in ("cgst", "sgst", "igst")
+                )
+                if sample_matches_net:
+                    tax_base = net_amt
+
+            if tax_base == taxable and discount is not None and discount > 0:
+                discounted_base = taxable - discount
+                tax_sum = cgst_amt + sgst_amt + igst_amt
+                rate_matches_disc = any(
+                    (r := to_decimal(item.get(f"{t}_rate"))) is not None
+                    and (a := to_decimal(item.get(f"{t}_amount"))) is not None
+                    and abs((discounted_base * r / 100) - a) <= MONEY_TOLERANCE
+                    and abs((taxable * r / 100) - a) > MONEY_TOLERANCE
+                    for t in ("cgst", "sgst", "igst")
+                )
+                net_matches_disc = net_amt is not None and (
+                    (abs(discounted_base - net_amt) <= MONEY_TOLERANCE and abs(taxable - net_amt) > MONEY_TOLERANCE)
+                    or (tax_sum > 0 and abs(discounted_base + tax_sum - net_amt) <= MONEY_TOLERANCE
+                        and abs(taxable + tax_sum - net_amt) > MONEY_TOLERANCE)
+                )
+                if rate_matches_disc or net_matches_disc:
+                    tax_base = discounted_base
 
         if taxable is not None and discount is not None and net_amt is not None and abs(taxable - discount - net_amt) <= MONEY_TOLERANCE:
             tax_base = net_amt
@@ -566,7 +595,7 @@ def validate_group(
         sum_sgst += sgst_amt
         sum_igst += igst_amt
 
-        if tax_base is not None and net_amt is not None and any(
+        if not both_gst and tax_base is not None and net_amt is not None and any(
             to_decimal(item.get(field)) is not None for field in ("cgst_amount", "sgst_amount", "igst_amount")
         ):
             expected_net = tax_base + cgst_amt + sgst_amt + igst_amt
@@ -680,6 +709,14 @@ def validate_group(
     cgst_hdr = to_decimal(header.get("cgst_total")) or Decimal("0")
     sgst_hdr = to_decimal(header.get("sgst_total")) or Decimal("0")
     igst_hdr = to_decimal(header.get("igst_total")) or Decimal("0")
+    if (cgst_hdr > 0 or sgst_hdr > 0) and igst_hdr > 0:
+        issues.append(_issue(
+            code="BOTH_INTRA_AND_INTER_TAX",
+            severity="error",
+            category="financial",
+            field="igst_total",
+            message=f"Invoice header has both CGST/SGST ({cgst_hdr + sgst_hdr:.2f}) and IGST ({igst_hdr:.2f}). A GST invoice cannot use both intra-state and inter-state tax.",
+        ))
     if abs(round_off) > 1 and round_off in (cgst_hdr, sgst_hdr, igst_hdr):
         issues.append(_issue(code="INVALID_ROUND_OFF", severity="error", category="financial", field="round_off",
                              message="Round off duplicates a tax total. Check the printed adjustment."))

@@ -304,6 +304,7 @@ def health(request: Request) -> dict[str, Any]:
         "ai_max_concurrency": config.AI_MAX_CONCURRENCY,
         "single_pass": cfg["single_pass"],
         "extraction_mode": cfg["extraction_mode"],
+        "row_rereads": cfg["row_rereads"],
     }
     if not valid_provider:
         payload["error"] = str(cfg["missing_message"])

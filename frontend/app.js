@@ -1049,7 +1049,7 @@ function renderSelectedGroup() {
         ${reread ? `<small>Focused read · ${escapeHtml(reread)}</small>` : ''}${crop}</span>
       ${canEdit ? `<button type="button" class="row-edit" data-edit-issue="${iss.id}">Edit</button>` : ''}
       ${iss.code === 'UNMAPPED_COLUMNS' ? '<button type="button" class="row-edit" data-map-columns>Match columns</button>' : ''}
-      ${iss.code === 'MISSING_PAGES' ? '<button type="button" class="row-edit" data-rescan>Rescan with more pages</button>' : ''}
+      ${iss.code === 'MISSING_PAGES' ? '<button type="button" class="row-edit" data-rescan>Add missing page</button>' : ''}
       ${conflict ? `<button type="button" class="button button-secondary button-sm" data-review-field="${escapeHtml(iss.field)}">Compare values</button>` :
         blocking ? '' : `<button class="button button-secondary button-sm" data-ack-issue="${iss.id}" type="button">Confirm</button>`}
     </div>`;
@@ -1514,6 +1514,12 @@ async function checkHealth() {
     state.imagesPerRequest = Number(data.images_per_request || 3);
     if ($('gridScan') && !state.gridScanTouched && data.extraction_mode) {
       $('gridScan').checked = data.extraction_mode !== 'legacy';
+    }
+    if ($('gridRereadCapText') && data.row_rereads !== undefined) {
+      const cap = Number(data.row_rereads);
+      $('gridRereadCapText').textContent = cap > 0
+        ? `Up to ${cap} focused AI check${cap === 1 ? '' : 's'} per invoice`
+        : 'Focused AI checks disabled';
     }
     renderPhotos();
     $('aiStatus').classList.toggle('online', Boolean(data.ai_configured));

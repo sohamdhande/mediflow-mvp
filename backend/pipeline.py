@@ -701,14 +701,26 @@ def _commit_batches(jobs: list[dict[str, Any]], results: list[Any], *, provider:
                 outcomes.append({"status": "succeeded", "items": len(result[0].items) if result else 0})
             except AIExtractionError as exc:
                 conn.execute("ROLLBACK TO batch")
+                err_msg = str(exc)
+                meta_parts = []
+                if exc.http_status is not None and f"HTTP {exc.http_status}" not in err_msg:
+                    meta_parts.append(f"HTTP {exc.http_status}")
+                if exc.finish_reason and f"finish={exc.finish_reason}" not in err_msg:
+                    meta_parts.append(f"finish={exc.finish_reason}")
+                if exc.attempt_count is not None and "attempt(s)" not in err_msg:
+                    meta_parts.append(f"attempts={exc.attempt_count}")
+                if meta_parts:
+                    err_msg = f"{err_msg} [{' '.join(meta_parts)}]"
                 conn.execute("""UPDATE extraction_batches SET status='failed',
                                 provider=COALESCE(?, provider), model=COALESCE(?, model),
                                 error_message=?, raw_response_json=?, finished_at=? WHERE id=?""",
-                             (provider, model, str(exc), exc.raw_text, db.utc_now(), bid))
-                outcomes.append({"status": "failed", "error": str(exc)})
+                             (provider, model, err_msg, exc.raw_text, db.utc_now(), bid))
+                outcomes.append({"status": "failed", "error": err_msg})
             finally:
                 conn.execute("RELEASE batch")
+        from backend import column_mapper
         for gid in changed:
+            column_mapper.promote_group_quantities(conn, gid)
             _validate_in_conn(conn, gid)
     return outcomes
 
@@ -1877,6 +1889,7 @@ def apply_layout(group_id, photo_id, decision, user, *, user_role: str = "operat
                 (gstin, decision.fingerprint, db.json_dumps(grid.table_headers), db.json_dumps(saved_keys), user, db.utc_now()))
         layout.update(keys=keys, unresolved=[], confirmed=True)
         conn.execute("UPDATE uploaded_photos SET identity_json=? WHERE id=?", (db.json_dumps(identity), photo_id))
+        mapper.promote_group_quantities(conn, group_id)
         _validate_in_conn(conn, group_id)
     refresh_page_evidence(group_id)
     return db.get_group_detail(group_id)
