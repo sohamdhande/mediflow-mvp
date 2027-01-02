@@ -13,6 +13,7 @@ LABEL_PATTERNS: dict[str, re.Pattern[str]] = {
     "due_date": re.compile(r"(?:payment\s*)?due\s*date\s*[:\-]?", re.IGNORECASE),
     "supplier_gstin": re.compile(r"\bgst(?:in(?:\s*no\.?|\s*/\s*unique\s+id)?|\s*no\.?)?\s*[:\-]?", re.IGNORECASE),
     "order_number": re.compile(r"\b(?:order|p\.?\s*o\.?)\s*(?:no\.?|number|ref(?:erence)?\.?)(?!\s*date)\s*[:\-]?", re.IGNORECASE),
+    "packing_slip": re.compile(r"\bp(?:ack(?:ing)?)?[.\s]*slip\s*(?:no\.?|number|#)\s*[:\-]?", re.I),
     "cheque_number": re.compile(r"\bcheq(?:ue)?\s*(?:no\.?|number)\s*[:\-]?", re.IGNORECASE),
     "buyer_code": re.compile(r"(?:customer|cust\.?|party|dealer|buyer)\s*code\s*[:\-]?", re.IGNORECASE),
     "irn": re.compile(r"\b(?:irn|i\.?r\.?)\s*(?:no\.?|number)?\s*[:\-]?", re.IGNORECASE),
@@ -163,7 +164,9 @@ def extract_labeled_fields(ocr_result: OcrPageResult) -> dict[str, dict[str, Any
                 if not tail:
                     continue
                 token = tail.split()[0].lstrip(":– " if field_name == "round_off" else ":-– ").rstrip(",;")
-                if field_name in ("invoice_number", "order_number", "cheque_number") and not any(ch.isdigit() for ch in token):
+                if field_name == "irn" and not re.fullmatch(r"[a-fA-F0-9]{16,64}", token):
+                    continue
+                if field_name in ("invoice_number", "order_number", "packing_slip", "cheque_number") and not any(ch.isdigit() for ch in token):
                     continue
                 # Never treat a printed date (e.g. 29-12-2026) as an invoice number.
                 if field_name == "invoice_number" and re.fullmatch(r"\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4}", token):
@@ -209,9 +212,17 @@ def reconcile_page_header(header, fields: dict[str, dict[str, Any]]) -> bool:
         entry = fields.get(key, {})
         return entry.get("value") if entry.get("confidence", 0) >= .85 else None
 
+    slip = value("packing_slip")
+    cleared = False
+    if slip and not fields.get("order_number") and header.order_number:
+        candidate = re.sub(r"\s*\[\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\]$", "", header.order_number.strip())
+        if candidate.casefold() == slip.casefold():
+            header.order_number = None
+            cleared = True
+
     number, issued, due = value("invoice_number"), value("invoice_date"), value("due_date")
     if not number or not issued or not parse_date_preserve_raw(issued)["normalized"]:
-        return False
+        return cleared
     if (fields["invoice_number"]["label"] == "doc_no_date"
             and header.invoice_number == f"{number}/{issued}" and header.invoice_date == issued):
         header.invoice_number = number
@@ -221,4 +232,4 @@ def reconcile_page_header(header, fields: dict[str, dict[str, Any]]) -> bool:
             and value("supplier_gstin") and value("supplier_gstin") == header.supplier_gstin):
         header.invoice_date = issued
         return True
-    return False
+    return cleared

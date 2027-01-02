@@ -534,3 +534,15 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible {o
   #reviewSection .issue-msg{flex-basis:75%}
   #headerPanel .field:nth-child(1),#headerPanel .field:nth-child(6){grid-column:1 / -1}
 }
+
+.invoice-layouts details + details { margin-top: 1rem; }
+.invoice-layouts summary { cursor: pointer; font-weight: 650; overflow-wrap: anywhere; }
+.layout-consent { display: flex; align-items: center; gap: .65rem; margin-block: .85rem; font-size: .9rem; }
+.layout-consent input { width: 1.15rem; height: 1.15rem; flex: none; }
+.column-choice { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; align-items: center; padding-block: .45rem; }
+.column-choice span, .column-choice select { min-width: 0; overflow-wrap: anywhere; }
+.column-choice small { display: block; opacity: .8; }
+.column-choice select { width: 100%; min-height: 44px; }
+.partial-notice { font-weight: 600; }
+@media(max-width: 450px) { .column-choice { grid-template-columns: 1fr; gap: .25rem; } }
+.issue-msg .row-source, .issue-msg small { display: block; margin-top: .35rem; }

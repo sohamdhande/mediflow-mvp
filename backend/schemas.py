@@ -409,3 +409,34 @@ class SupplierProfileRequest(BaseModel):
     validation_rules: dict[str, Any] = Field(default_factory=dict)
     product_code_map: dict[str, str] = Field(default_factory=dict)
 
+
+
+class TableGridResponse(BaseModel):
+    """A rectangular transcription. Column positions, including blanks, are significant."""
+    doc_type: DocType
+    page_number: int | None = Field(default=None, ge=1, le=10000)
+    total_pages: int | None = Field(default=None, ge=1, le=10000)
+    header: ExtractedHeader
+    table_headers: list[str] = Field(max_length=80)
+    rows: list[list[str | None]] = Field(max_length=1000)
+    printed_row_count: int | None = Field(default=None, ge=0, le=10000)
+    warnings: list[str] = Field(default_factory=list)
+    _normalize_page_label = model_validator(mode="before")(_split_page_label)
+
+    @model_validator(mode="after")
+    def rectangular(self):
+        if self.rows and (not self.table_headers or self.doc_type in ("delivery_doc", "unrelated")):
+            raise ValueError("Product rows require invoice columns and an invoice page.")
+        if any(len(row) != len(self.table_headers) or not any(str(v or "").strip() for v in row)
+               for row in self.rows):
+            raise ValueError("Each product needs one cell for every column, including nulls.")
+        if any(len(title) > 120 for title in self.table_headers):
+            raise ValueError("Column label too long.")
+        return self
+
+
+class LayoutDecision(BaseModel):
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    keys: list[str] = Field(min_length=1, max_length=80)
+    remember: bool = False
+    updated_at: str

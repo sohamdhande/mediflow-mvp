@@ -148,3 +148,26 @@ Run `python tests/score_scan.py SESSION_ID data/scan-reference.json` from the pr
 ```
 
 Only the listed fields are scored. Compare unedited sessions using identical photos and check the reference against the source first. This measures saved row transcription, including any operator edits, and requires printed serials. Missing or ambiguous serials count as misses for every listed field. Unexpected rows are reported separately. Numeric fields compare as decimals and text compares without case or outer whitespace. A different date format counts as a mismatch.
+
+## Printed columns preview
+
+Select **Read by printed columns** before scanning all pages together. The server can default new automatic scans to this mode with `EXTRACTION_MODE=grid`. The default is `legacy`. Group-only scans and manual batch extraction use the existing workflow. Restart the server after changing configuration. Startup creates the layout and row audit tables. Use durable storage for the database and photos.
+
+The reader preserves column order, repeated headings and empty cells. **Match columns** opens unresolved columns. Check the sample row and apply a mapping before editing individual rows. Optionally remember it for the same supplier GSTIN and ordered, normalized headings. A different heading sequence gets a fresh mapping. Applying a layout uses the saved transcription and does not call the model. The mapping does not fix a misread cell or a missing line.
+
+A readable e-invoice QR provides a comparison only. Its signature is unchecked. Review unresolved differences against the original. For disputed rows with a matched OCR crop, the server can send up to three additional row images per invoice to the configured AI service. Set `GRID_ROW_REREADS=0` to disable these requests. Automatic corrections are restricted to corroborated first-word spelling edits and unit PTR or MRP, require a matching batch and must reduce open checks. Review the correction history before approval. Explicitly confirmed partial exports have a `PARTIAL_` filename prefix.
+
+### Offline regression check
+
+Run from the repository root with Python dependencies installed and OCR assets built. The private directory is excluded from Git and Docker. Keep it out of shared archives. The runner creates a temporary database and replays frozen responses without an AI key.
+
+```sh
+npm run test:ocr
+python -m pytest -q tests/test_*.py
+python tests/benchmark_golden.py --mode legacy --save-baseline tests/local_fixtures/baseline.json
+python tests/benchmark_golden.py --mode grid --baseline tests/local_fixtures/baseline.json
+```
+
+Each command can be run independently. The baseline command writes the result even when the strict check fails. The default gate fails on any wrong reference cell, missing or extra groups or rows, incorrect missing-page lists, or an error with no matching field warning. Comparing against a baseline also rejects changed fixtures and new incorrect cells. Only fields included in the reference are scored.
+
+For a new private set, pass `--fixtures DIRECTORY`. Its `manifest.json` contains a `pages` array with relative file names for `image`, `legacy` and `grid` plus the image's `sha256`, an optional `ocr` file containing the device submission, and an `expected` array of hand-checked invoices. Each reference has a `header` including `invoice_number`, ordered `items`, and optional `missing_pages`. Store each model response as its parsed JSON object. A saved focused read is a pair of row object and token count in `<crop SHA-256>.row.json`. Missing reads leave the dispute open. Repeat on unseen layouts and compare actual exported columns before promoting the preview.

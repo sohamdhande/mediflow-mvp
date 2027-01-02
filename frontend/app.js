@@ -650,6 +650,7 @@ function setBusy(busy, label = 'Processing…') {
 function lockQueue(busy) {
   state.uploading = busy;
   $('useServerOcr').disabled = busy;
+  $('gridScan').disabled = busy;
   for (const id of ['cameraBtn','galleryBtn','folderBtn','mobileQuickScan','cameraStatusPill']) $(id).disabled = busy;
   lockSetup(false);
   setBusy(busy);
@@ -755,7 +756,7 @@ async function uploadSession(autoProcess) {
     if (saved < files.length) report += 'Remaining invoice pages will use server OCR if available.';
     if (!fresh.groups.length || (autoProcess && ['grouped','partial'].includes(fresh.status))) {
       setBusy(true, 'Processing saved scan…');
-      await processSavedScan(fresh.id, autoProcess ? 'scan' : 'group', report);
+      await processSavedScan(fresh.id, autoProcess ? ($('gridScan').checked ? 'grid' : 'scan') : 'group', report);
     } else {
       $('scanReport').textContent = 'Opened the existing scan.';
     }
@@ -867,6 +868,64 @@ function selectGroup(groupId) {
   renderSelectedGroup();
 }
 
+function renderInvoiceLayouts(g) {
+  const host = $('invoiceLayouts');
+  const pages = (g.pages || []).filter(p => p.role === 'invoice_page' && !p.is_duplicate_of);
+  const grids = pages.filter(p => p.identity?.layout);
+  const qrPages = pages.filter(p => p.identity?.einvoice_qr);
+  const corrected = pages.filter(p => p.identity?.quantity_repair);
+  host.hidden = !(grids.length || qrPages.length || corrected.length || g.missing_pages?.length);
+  host.innerHTML = '';
+  if (g.missing_pages?.length) {
+    host.innerHTML = '<p class="partial-notice">Partial invoice · Pages ' + g.missing_pages.map(escapeHtml).join(', ') +
+      ' missing. Any export will be labelled PARTIAL and include only the scanned items.</p>';
+  }
+  for (const p of corrected) {
+    const fix = p.identity.quantity_repair;
+    host.innerHTML += '<p>Page ' + escapeHtml(p.page_order) + ', row ' + escapeHtml(fix.row) +
+      ' · OCR and the printed totals support ' + escapeHtml(fix.quantity) + ' × ' + escapeHtml(fix.rate) +
+      '. Initial reading was ' + escapeHtml(fix.old_qty) + ' × ' + escapeHtml(fix.old_rate) + '.</p>';
+  }
+  if (qrPages.length) {
+    const qr = qrPages[0].identity.einvoice_qr;
+    host.innerHTML += '<details><summary>QR details · Signature unchecked</summary><p class="muted small">' +
+      [qr.invoice_number && g.header?.invoice_number && qr.invoice_number !== g.header.invoice_number
+         ? 'QR number ' + qr.invoice_number + ' · Printed number kept as ' + g.header.invoice_number
+         : qr.invoice_number, qr.invoice_date, qr.item_count ? qr.item_count + ' items' : '',
+       qr.invoice_total ? 'QR total ₹' + qr.invoice_total : ''].filter(Boolean).map(escapeHtml).join(' · ') + '</p></details>';
+  }
+  const updates = (g.items || []).flatMap(item =>
+    Object.entries(g.row_checks?.[item.id]?.applied || {}).map(([field, original]) =>
+      `<p>${escapeHtml(field.replaceAll('_',' '))} · ${escapeHtml(original)} → ${escapeHtml(item[field])}</p>`));
+  if (updates.length) host.innerHTML += '<details><summary>Focused checks · ' + updates.length +
+    ' corrections</summary>' + updates.join('') + '</details>';
+  if (['approved','exported','cancelled'].includes(g.status)) return;
+  const names = {trade_unit:'Unit trade price (PTR and rate)', rate_pts:'Rate and PTS',
+    gross:'Gross line amount', ignore:'Ignore column'};
+  for (const page of grids) {
+    const layout = page.identity.layout;
+    const count = layout.unresolved.length;
+    const selectors = layout.titles.map((title, index) => {
+      const selected = layout.unresolved.includes(index) ? null : layout.keys[index];
+      const options = (g.layout_choices || []).map(key =>
+        '<option value="' + escapeHtml(key) + '"' + (selected === key ? ' selected' : '') + '>' +
+        escapeHtml(names[key] || key.replaceAll('_',' ')) + '</option>').join('');
+      return '<label class="column-choice"><span>' + (index+1) + '. ' + escapeHtml(title || 'Untitled') +
+        '<small>' + escapeHtml(layout.sample[index] || 'Blank in first row') + '</small></span>' +
+        '<select required><option value="">Choose field</option>' + options + '</select></label>';
+    }).join('');
+    host.innerHTML += `<details ${count ? 'open' : ''}><summary>Page ${page.page_order} · ${count ?
+      count + (count === 1 ? ' column to check' : ' columns to check') : layout.confirmed ? 'Confirmed columns' : 'Check column mapping'}</summary>
+      <form data-layout-photo="${escapeHtml(page.id)}">
+        <p class="muted small">Match each heading to a field using the first product as a sample. Changes apply to this page.</p>
+        ${layout.section_totals?.length ? '<p>' + layout.section_totals.length + ' section subtotals excluded after matching quantities and amounts.</p>' : ''}
+        ${selectors}
+        <label class="layout-consent"><input type="checkbox" name="remember"> Remember for this GSTIN and identical headings on future scans</label>
+        <button class="button button-secondary" type="submit">Apply columns</button>
+      </form></details>`;
+  }
+}
+
 function renderSelectedGroup() {
   const g = getSelectedGroup();
   if (!g) return;
@@ -901,6 +960,7 @@ function renderSelectedGroup() {
   $('issueCountTag').textContent = groups.size ? `${groups.size} area${groups.size === 1 ? '' : 's'} to check` : 'No open checks';
   $('issueCountTag').className = `tag ${openIssues.some(i => i.severity === 'error') ? 'tag-red' : openIssues.length ? 'tag-amber' : 'tag-green'}`;
 
+  renderInvoiceLayouts(g);
   // Batch status strip with retry buttons
   const batches = g.batches || [];
   if (batches.some(b => b.status !== 'succeeded')) {
@@ -928,10 +988,15 @@ function renderSelectedGroup() {
     const conflict = iss.code === 'OCR_AI_CONFLICT';
     const canEdit = !conflict && (iss.item_id || HEADER_FIELDS.some(([key]) => key === iss.field));
     const blocking = iss.requires_correction || conflict;
+    const reread = g.row_checks?.[iss.item_id]?.values?.[iss.field];
+    const crop = ocr?.row_evidence?.[iss.item_id] ?
+      `<a class="row-source" href="/api/items/${iss.item_id}/source" target="_blank" rel="noopener">View printed row ↗</a>` : '';
     return `<div class="issue-row ${iss.severity}">
       <span class="tag ${blocking ? 'tag-red' : 'tag-amber'}">${blocking ? 'Fix' : 'Review'}</span>
-      <span class="issue-msg">${escapeHtml(iss.message)}</span>
+      <span class="issue-msg">${escapeHtml(iss.message)}
+        ${reread ? `<small>Focused read · ${escapeHtml(reread)}</small>` : ''}${crop}</span>
       ${canEdit ? `<button type="button" class="row-edit" data-edit-issue="${iss.id}">Edit</button>` : ''}
+      ${iss.code === 'UNMAPPED_COLUMNS' ? '<button type="button" class="row-edit" data-map-columns>Match columns</button>' : ''}
       ${iss.code === 'MISSING_PAGES' ? '<button type="button" class="row-edit" data-rescan>Rescan with more pages</button>' : ''}
       ${conflict ? `<button type="button" class="button button-secondary button-sm" data-review-field="${escapeHtml(iss.field)}">Compare values</button>` :
         blocking ? '' : `<button class="button button-secondary button-sm" data-ack-issue="${iss.id}" type="button">Confirm</button>`}
@@ -1407,6 +1472,27 @@ function wireEvents() {
     if (card) selectGroup(card.dataset.selectGroup);
   });
 
+  $('invoiceLayouts').addEventListener('submit', async e => {
+    e.preventDefault();
+    const form = e.target;
+    const group = getSelectedGroup();
+    const page = group?.pages.find(p => p.id === form.dataset.layoutPhoto);
+    if (!page || state.headerDrafts.has(group.id)) return toast('Save header changes before applying columns.');
+    const btn = form.querySelector('button');
+    btn.disabled = true;
+    try {
+      await apiFetch(`/api/groups/${group.id}/layouts/${page.id}`, {
+        method: 'PUT', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({keys: [...form.querySelectorAll('select')].map(s => s.value),
+          fingerprint: page.identity.layout.fingerprint, remember: form.elements.remember.checked,
+          updated_at: group.updated_at}),
+      });
+      await refreshSessionAndGroup(group.id);
+      toast('Column mapping applied.');
+    } catch (err) { toast(err.message); }
+    finally { btn.disabled = false; }
+  });
+
   // Group review actions
   $('batchStrip').addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-retry-batch]'); if (!btn) return;
@@ -1498,6 +1584,16 @@ function wireEvents() {
         toast('Originals queued for a new scan. Add the missing pages, then scan together. The old scan stays in History.', 6000);
       } catch (err) { toast(err.message); }
       finally { lockQueue(false); }
+      return;
+    }
+    if (e.target.closest('[data-map-columns]')) {
+      const first = [...$('invoiceLayouts').querySelectorAll('select')].find(s => !s.value)
+        || $('invoiceLayouts').querySelector('details[open] select');
+      if (first) {
+        first.closest('details').open = true;
+        first.scrollIntoView({block:'center'});
+        first.focus({preventScroll:true});
+      } else $('invoiceLayouts').scrollIntoView({block:'center'});
       return;
     }
     const compare = e.target.closest('[data-review-field]');

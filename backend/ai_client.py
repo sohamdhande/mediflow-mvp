@@ -163,7 +163,7 @@ def call_json_completion(
     last_exc: Exception | None = None
     last_raw: str | None = None
     attempt = 0
-    effort_override: str | None = None
+    effort_override: str | None = cfg.get("effort_override")
 
     while True:
         try:
@@ -197,6 +197,8 @@ def call_json_completion(
             try:
                 parsed_json = json.loads(cleaned)
             except json.JSONDecodeError:
+                if cfg.get("disable_repair"):
+                    raise
                 # One targeted repair pass without inventing data.
                 parsed_json = _repair_json(client, cfg, cleaned, max_tokens)
 

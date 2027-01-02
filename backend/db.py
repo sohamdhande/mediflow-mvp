@@ -181,6 +181,12 @@ def init_db() -> None:
             group_id TEXT PRIMARY KEY REFERENCES invoice_groups(id) ON DELETE CASCADE,
             summary_json TEXT NOT NULL
         )""")
+        if "005_invoice_layouts" not in applied:
+            conn.execute((config.MIGRATIONS_DIR / "005_invoice_layouts.sql").read_text(encoding="utf-8"))
+            conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES ('005_invoice_layouts', ?)", (utc_now(),))
+        if "006_row_checks" not in applied:
+            conn.execute((config.MIGRATIONS_DIR / "006_row_checks.sql").read_text(encoding="utf-8"))
+            conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES ('006_row_checks', ?)", (utc_now(),))
         _seed_default_template(conn)
 
 
@@ -395,6 +401,9 @@ def _load_group_detail(conn: sqlite3.Connection, grow: sqlite3.Row) -> dict[str,
            FROM extraction_batches WHERE group_id = ? ORDER BY batch_index ASC""",
         (gid,),
     ).fetchall()
+    if any((p.get("identity") or {}).get("layout") for p in g["pages"]):
+        from backend.column_mapper import CHOICES
+        g["layout_choices"] = list(CHOICES)
     g["batches"] = []
     for br in batches:
         bd = dict(br)
@@ -407,6 +416,8 @@ def _load_group_detail(conn: sqlite3.Connection, grow: sqlite3.Row) -> dict[str,
         (gid,),
     ).fetchall()
     g["items"] = [serialize_item(r) for r in items]
+    g["row_checks"] = {r[0]: json_loads(r[1], {}) for r in conn.execute(
+        "SELECT item_id,result_json FROM row_checks WHERE group_id=?", (gid,))}
     issues = conn.execute(
         "SELECT * FROM validation_issues WHERE group_id = ? ORDER BY CASE severity WHEN 'error' THEN 0 WHEN 'review' THEN 1 ELSE 2 END, created_at ASC",
         (gid,),

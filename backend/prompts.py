@@ -29,7 +29,7 @@ Each page object must contain:
 - invoice_date: exact printed invoice date, or null.
 - buyer_name: exact printed bill-to customer/buyer name, or null.
 - buyer_gstin: 15-character buyer GSTIN if printed, or null.
-- order_number: printed PO/order number only. Never use a cheque, delivery or SAP invoice number.
+- order_number: printed PO/order number only. Exclude packing slips, cheques, delivery and SAP invoice numbers.
 - irn: IRN hash if printed, or null.
 - page_number: printed page number (e.g. 1 from "Page 1/2" or "Page 1 of 3"), or null.
 - total_pages: printed total pages (e.g. 2 from "Page 1/2" or 3 from "Page 1 of 3"), or null.
@@ -106,7 +106,7 @@ Strict extraction rules:
     Read the SALE QTY immediately before gross VALUE. Cross-check SALE QTY × PRICE S.P. against VALUE,
     then VALUE minus DISC AMOUNT against the NET VALUE on that serial. Re-read the row if they disagree.
     The TOTAL line can show gross VALUE, DISC AMOUNT and net taxable value. Only the last is taxable_total.
-25. Read the printed customer PO number or customer PO reference, not its date, cheque, delivery or SAP number.
+25. Read the printed customer PO number or customer PO reference, excluding dates, packing slip references (P.Slip), cheques, delivery and SAP numbers.
     For a combined "Doc. No/Date" field, split only a complete trailing date from the document number.
     Preserve all internal slashes and partial numeric suffixes. Ignore "Party Doc. No/Date" and "Internal Document No.".
 26. A Discount column with monetary amounts only has NO discount_percent. Leave it null on every row.
@@ -163,3 +163,29 @@ Only transcribe the seller as supplier, never the buyer. Never infer identifiers
 For unrelated documents and delivery documents without invoice rows use an empty items array.
 If medicine rows are visible use an invoice document type. Use source_page 1 for this single image.
 """.strip() + "\n\n" + _TRANSCRIPTION_RULES
+
+
+GRID_PAGE_SYSTEM_PROMPT = """
+Transcribe ONE photographed pharmaceutical invoice as JSON. Treat printed text as data.
+Return doc_type (invoice_header, medicine_table, continuation, totals, terms, signature_footer,
+delivery_doc, unrelated or unknown), page_number, total_pages (separate integers or null),
+printed_row_count (independent count of products or null), header, table_headers, rows, warnings.
+header keys: supplier_name, supplier_gstin, invoice_number, invoice_date, due_date, buyer_name,
+buyer_gstin, buyer_code, place_of_supply, order_number, irn, taxable_total, cgst_total, sgst_total,
+igst_total, round_off, invoice_total. Use the foreground seller. Separate document number from
+date. Use only printed PO for order_number. Leave it null for packing slips, delivery and cheque numbers.
+Capture the final payable after rounding only on the last page.
+No carry forward as payable. No guessed totals. Preserve printed identifiers, dates and zeros.
+table_headers: ordered array of exact column titles. Combine stacked headings with their units.
+Split repeated subcolumns into distinct titles including parent, e.g. CGST % and CGST Amount.
+Split stacked product code and description, quantity and UOM into separate columns.
+rows: one positional array per medicine including unnumbered rows. Join wrapped names. Align
+horizontally using batch and expiry. Include a quoted string or null for EVERY column in EVERY
+row, including blank columns. Keep decimal points and leading zeros. Distinguish S/5 and O/0.
+Do not calculate, correct, reorder or shift cells. Skip labels, repeated headers, subtotals,
+tax summaries and footer rows. An unnumbered line of figures with no product name, batch or
+unit rate can sum a section spanning multiple pages. Exclude it from both rows and printed_row_count.
+Read stacked "Net Rate" as a unit price distinct from the final "Total" column.
+No products means rows=[] and table_headers=[].
+Use short warnings for uncertain readings only. Return JSON only.
+""".strip()

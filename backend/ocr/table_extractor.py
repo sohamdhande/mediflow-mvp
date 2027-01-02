@@ -48,7 +48,7 @@ SERIAL_START_RE = re.compile(r"^(\d{1,3})\.?$")
 HSN_RE = re.compile(r"\b300[0-9]{1,5}\b")
 EXP_DATE_RE = re.compile(r"\b(?:0[1-9]|1[0-2])[./\-](?:2\d|3\d|202\d|203\d)\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[\-/]?(?:2\d|3\d|202\d|203\d)\b", re.IGNORECASE)
 PRICE_RE = re.compile(r"^\d{1,6}(?:\.\d{1,2})?$")
-NON_ITEM_LINE_RE = re.compile(r"\b(sub\s*total|grand\s*total|page\s*\d+|carried\s*forward|brought\s*forward|hsn\s*summary)\b", re.IGNORECASE)
+NON_ITEM_LINE_RE = re.compile(r"\b(sub\s*total|grand\s*total|page\s*\d+|carr(?:y|ied)\s*forward|brought\s*forward|hsn\s*summary)\b", re.IGNORECASE)
 
 
 def _match_column_key(word_text: str) -> str | None:
@@ -118,6 +118,9 @@ def detect_column_bands(header_lines: list[OcrLine]) -> list[tuple[int, int, str
                 key = "expiry_date_raw"
             elif wt == "sale" and (bt == "rate" or ft == "rate"):
                 key = "billing_rate_raw"
+            elif wt in ("2ty", "qty.", "qty") and any(o.text.strip().lower() == "sale" for o in all_words):
+                # A fold through the Qty heading can turn Q into 2.
+                key = "invoice_quantity_raw"
             elif wt == "net" and (bt == "rate" or ft == "rate"):
                 key = "net_rate"
             elif wt == "taxable" and (bt == "amount" or ft == "amount"):
@@ -228,8 +231,6 @@ def _merge_block_into_row(
                 key = _assign_word_to_band(w, bands)
                 if not key or key in ("row_number", "old_mrp", "gross_value", "net_rate"):
                     continue
-                if key == "item_name_raw" and SERIAL_START_RE.match(w.text.strip()):
-                    continue
                 if key == "hsn_code_raw" and not re.fullmatch(r"\d{4,8}", w.text.strip()):
                     # Skip the row serial number or shift a left-aligned product word back into item_name_raw.
                     if SERIAL_START_RE.match(w.text.strip()):
@@ -276,13 +277,23 @@ def _cell_rows(result: OcrPageResult, photo_id: str | None) -> list[StructuredMe
     h = max(1, exp.bbox[3] - exp.bbox[1])
     headers = [l for l in lines if abs(cy(l) - cy(exp)) < 1.6 * h]
     batch = next((l for l in headers if re.fullmatch(r"batch(?: no\.?| number)?", l.text.strip(), re.I)), None)
-    if not batch or cx(batch) >= cx(exp) or any(_match_column_key(l.text) == "row_number" for l in headers):
+    if not batch or cx(batch) >= cx(exp):
         return []
     dates = sorted((l for l in lines if l.bbox[1] >= exp.bbox[3] and abs(cx(l) - cx(exp)) < 1.5 * h
                     and EXP_DATE_RE.fullmatch(l.text.strip())), key=cy)
-    if len(dates) < 2:
+    if not dates or (len(dates) > 1 and any(_match_column_key(l.text) == "row_number" for l in headers)):
         return []
     desc_hdr = next((l for l in headers if re.search(r"desc|product|particular|item\s*name|medicine", l.text, re.I)), None)
+    if len(dates) == 1:
+        # One date alone does not establish a complete table. Require a
+        # description anchor and only one batch-shaped token in this column.
+        from difflib import SequenceMatcher
+        if not desc_hdr:
+            desc_hdr = next((l for l in headers if SequenceMatcher(None, l.text.lower(), "description").ratio() >= .85), None)
+        tokens = [l for l in lines if l.bbox[1] > batch.bbox[3] and abs(cx(l)-cx(batch)) < h
+                  and re.fullmatch(r"(?=.*\d)[A-Za-z0-9/-]{4,}", l.text.strip())]
+        if not desc_hdr or len(tokens) != 1:
+            return []
     name_offset = (cy(desc_hdr) - cy(exp)) if desc_hdr else 0.0
     code_name_re = re.compile(r"^(?:([A-Z]{2,4}\d{5,8})\s+)?(?:(\d{6,8})\s+)?([A-Za-z]{3}.*)$")
     rows = []
@@ -296,6 +307,7 @@ def _cell_rows(result: OcrPageResult, photo_id: str | None) -> list[StructuredMe
             and abs(cy(l) - (cy(date) + name_offset)) < .75 * h
             and l.bbox[0] < batch.bbox[0] - 3 * h
             and (not desc_hdr or (l.bbox[0] < desc_hdr.bbox[2] and l.bbox[2] > desc_hdr.bbox[0]))
+            and not NON_ITEM_LINE_RE.search(l.text)
             and code_name_re.match(l.text.strip())
         ]
         if len(batches) != 1 or not names:
@@ -473,6 +485,33 @@ def extract_table_rows_from_ocr(
 
 
 
+def _printed_tax_inclusive_value(result, row, item):
+    """Check a single-product table against an explicit rightmost Total Value column."""
+    from backend.validation import to_decimal
+    if (not item.batch_number or row.batch_number_raw != item.batch_number
+            or row.expiry_date_raw != item.expiry_date or not row.bbox):
+        return None
+    base = to_decimal(item.taxable_value)
+    taxes = [to_decimal(v) for v in (item.cgst_amount, item.sgst_amount, item.igst_amount) if v]
+    if (not base or base <= 0 or to_decimal(item.net_amount) != base or None in taxes or sum(taxes) <= 0):
+        return None
+    headers = [l for l in result.lines if l.text.strip().casefold() == "total value"
+               and l.bbox[0] > .75 * result.width and l.bbox[3] < row.bbox[1]]
+    if len(headers) != 1:
+        return None
+    left, top, right, bottom = headers[0].bbox
+    height = bottom - top
+    aligned = [line for line in result.lines if line.confidence >= .9
+               and left <= (line.bbox[0] + line.bbox[2]) / 2 <= right
+               and row.bbox[1] <= line.bbox[1] <= row.bbox[3] + height
+               and to_decimal(line.text) is not None]
+    if aligned:
+        first = min(aligned, key=lambda line: line.bbox[1])
+        if to_decimal(first.text) == base + sum(taxes):
+            return first.text.strip()
+    return None
+
+
 def reconcile_trade_prices(items, result: OcrPageResult) -> bool:
     """Distinguish printed unit trade prices from extended TP/PTR values and fill missing PTR from exact OCR cells."""
     from backend.validation import to_decimal
@@ -482,16 +521,34 @@ def reconcile_trade_prices(items, result: OcrPageResult) -> bool:
     labels = {re.sub(r"\s+", "", line.text.upper()) for line in result.lines}
     extended = {"TRADE", "TP/PTRVALUE", "PTS"}.issubset(labels)
     has_tp = any(re.fullmatch(r"PTR|(?:PRICE)?T\.?P\.?", lab) for lab in labels)
-    if not extended and "RATE/PTS" not in labels and not has_tp:
+    if not extended and "RATE/PTS" not in labels and not has_tp and "TOTALVALUE" not in labels:
         return False
     rows = _cell_rows(result, None)
     if not rows or len(rows) != len(items):
         return False
     changed = False
+    if len(items) == 1:
+        value = _printed_tax_inclusive_value(result, rows[0], items[0])
+        if value:
+            items[0].net_amount = value
+            changed = True
+    # A complete column can corroborate a price copied from another product.
+    # Require both readers to agree on that other product's batch and unit price.
+    confirmed = {to_decimal(r.ptr_raw) for r, it in zip(rows, items)
+                 if it.batch_number and it.batch_number == r.batch_number_raw
+                 and to_decimal(it.ptr) == to_decimal(r.ptr_raw)}
     for row, item in zip(rows, items):
         rate, ptr = to_decimal(item.billing_rate), to_decimal(item.ptr)
         same_batch = item.batch_number and row.batch_number_raw == item.batch_number
         ocr_ptr = to_decimal(row.ptr_raw)
+        if (same_batch and ptr and ptr in confirmed and rate and ocr_ptr
+                and ptr < rate <= ocr_ptr <= (to_decimal(item.mrp) or 0)
+                and row.expiry_date_raw == item.expiry_date and to_decimal(row.pts_raw) == rate
+                and row.invoice_quantity_raw and to_decimal(row.invoice_quantity_raw) == to_decimal(item.paid_quantity)
+                and row.ocr_confidence >= .9):
+            item.ptr = row.ptr_raw
+            ptr = ocr_ptr
+            changed = True
         if ptr is None and same_batch and ocr_ptr is not None and (rate is None or ocr_ptr >= rate):
             item.ptr = row.ptr_raw
             ptr = ocr_ptr
@@ -585,3 +642,82 @@ def reconcile_subtotal_folded_rows(items, result: OcrPageResult) -> bool:
         ]
         changed = True
     return changed
+
+
+def printed_total_quantity(result: OcrPageResult) -> str | None:
+    """Only a labelled total, never a Qty header or a bare section total."""
+    pattern = re.compile(r"\btotal\s*[-:>]*\s*(?:qty\.?|quantity)\s*:?\s*(\d{1,8})(?![.,\d])\b", re.I)
+    values = {v for line in result.lines if line.confidence >= .9
+              for v in pattern.findall(line.text)}
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def rate_repair_candidates(items, result):
+    """Propose a correction when a printed rate was shifted into the discount column."""
+    from backend.validation import to_decimal as number
+    by_batch = {}
+    for row in extract_table_rows_from_ocr(result, photo_id=None):
+        if row.batch_number_raw:
+            by_batch.setdefault(row.batch_number_raw, []).append(row)
+    candidates = []
+    for index, item in enumerate(items):
+        matches = by_batch.get(item.batch_number, [])
+        if len(matches) != 1 or not item.row_number:
+            continue
+        row = matches[0]
+        if row.row_number != item.row_number or row.ocr_confidence < .9:
+            continue
+        if (not item.expiry_date or item.expiry_date != row.expiry_date_raw
+                or not row.hsn_code_raw or (item.hsn_code or item.material_code) != row.hsn_code_raw):
+            continue
+        if any(v and number(v) != 0 for v in (item.bonus_quantity, row.bonus_quantity_raw,
+                item.discount_percent, row.discount_percent_raw, row.discount_amount_raw)):
+            continue
+        qty, rate, taxable, net, old_qty, old_rate = map(number, (
+            row.invoice_quantity_raw, row.billing_rate_raw, row.taxable_value_raw, row.net_amount_raw,
+            item.paid_quantity or item.invoice_quantity, item.billing_rate))
+        if any(v is None or v <= 0 for v in (qty, rate, taxable, net, old_qty, old_rate)):
+            continue
+        if (qty == old_qty or old_rate == rate or qty * rate != taxable
+                or number(item.discount_amount) != rate or number(item.taxable_value) != taxable
+                or not number(item.ptr) or not number(item.mrp)
+                or number(item.net_amount) != net or number(item.ptr) != number(row.ptr_raw)
+                or number(item.mrp) != number(row.mrp_raw) or old_qty * old_rate == taxable):
+            continue
+        tax = sum(number(v) or 0 for v in (row.cgst_amount_raw, row.sgst_amount_raw, row.igst_amount_raw))
+        if net != taxable + tax or any(
+            number(getattr(item, key)) != number(getattr(row, key + "_raw"))
+            for key in ("cgst_amount", "sgst_amount", "igst_amount")
+        ):
+            continue
+        candidates.append(dict(index=index, quantity=row.invoice_quantity_raw, rate=row.billing_rate_raw))
+    return candidates
+
+
+def reconcile_invoice_quantity(pages):
+    """Accept one unique, independently reconciled correction across a complete invoice."""
+    from backend.validation import to_decimal as number
+    proposals = [(page, identity, c) for page, identity, meta in pages
+                 for c in meta.get("rate_candidates", [])]
+    if len(proposals) != 1:
+        return
+    page, identity, candidate = proposals[0]
+    if (any(p.total_pages != len(pages) or p.page_number != n for n, (p, _, _) in enumerate(pages, 1))
+            or not pages[-1][1].get("printed_quantity")):
+        return
+    expected = number(pages[-1][1]["printed_quantity"])
+    rows = [row for p, _, _ in pages for row in p.items]
+    quantities = [number(r.paid_quantity or r.invoice_quantity) for r in rows]
+    if (None in quantities or any(r.bonus_quantity and number(r.bonus_quantity) != 0 for r in rows)
+            or any(r.invoice_quantity and r.paid_quantity and number(r.invoice_quantity) != number(r.paid_quantity)
+                   for r in rows)):
+        return
+    item = page.items[candidate["index"]]
+    before = number(item.paid_quantity or item.invoice_quantity)
+    if sum(quantities) - before + number(candidate["quantity"]) != expected:
+        return
+    identity["quantity_repair"] = dict(row=item.row_number, old_qty=str(before), old_rate=item.billing_rate,
+                                       quantity=candidate["quantity"], rate=candidate["rate"])
+    item.invoice_quantity = item.paid_quantity = candidate["quantity"]
+    item.billing_rate = candidate["rate"]
+    item.discount_amount = None

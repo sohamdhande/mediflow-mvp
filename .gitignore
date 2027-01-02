@@ -7,3 +7,6 @@ data/
 .pytest_cache/
 node_modules/
 frontend/ocr-dist/
+
+# Private invoice photographs, reference exports and provider captures
+tests/local_fixtures/

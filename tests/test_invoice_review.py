@@ -84,7 +84,10 @@ def test_missing_pages_can_be_confirmed_approved_and_exported(client):
         if not iss["acknowledged"]:
             assert client.post(f"/api/issues/{iss['id']}/acknowledge").status_code == 200
     assert client.post(f"/api/groups/{gid}/approve", json={}).status_code == 200
-    assert client.post(f"/api/groups/{gid}/export?format=csv").status_code == 200
+    for fmt in ("csv", "xlsx"):
+        export = client.post(f"/api/groups/{gid}/export?format={fmt}")
+        assert export.status_code == 200
+        assert 'filename="PARTIAL_' in export.headers["Content-Disposition"]
 
 
 @pytest.mark.parametrize("problem", ["footer", "shift", "partial", "conflicting_code", "bonus", "bad_math"])

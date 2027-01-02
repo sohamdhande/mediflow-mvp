@@ -179,6 +179,11 @@ def validate_group(
         identity = page.get("identity") or {}
         if page.get("role") != "invoice_page" or page.get("is_duplicate_of"):
             continue
+        layout = identity.get("layout") or {}
+        if layout.get("unresolved"):
+            titles = ", ".join(layout["titles"][i] or f"Column {i+1}" for i in layout["unresolved"])
+            issues.append(_issue(code="UNMAPPED_COLUMNS", severity="error", category="completeness",
+                                 message=f"Page {page.get('page_order')} needs a column mapping for {titles}."))
         page_rows = rows_by_photo.get(page["id"], [])
         expected = identity.get("printed_row_count")
         if not pending_batches and not failed_batches:
@@ -198,6 +203,20 @@ def validate_group(
             issues.append(_issue(code="PAGE_WITHOUT_ROWS", severity="review", category="completeness",
                                  message=f"Page {page.get('page_order')} appeared to contain medicine rows but none were extracted."))
 
+    from backend.einvoice_qr import discrepancies
+    complete = not (missing_pages or pending_batches or failed_batches)
+    if complete and items:
+        expected_qty = {to_decimal((p.get("identity") or {}).get("printed_quantity")) for p in pages
+                        if p.get("role") == "invoice_page" and not p.get("is_duplicate_of")} - {None}
+        quantities = [to_decimal(r.get("paid_quantity") or r.get("invoice_quantity")) for r in items]
+        if (len(expected_qty) == 1 and None not in quantities and sum(quantities) not in expected_qty
+                and not any(to_decimal(r.get("bonus_quantity")) for r in items)):
+            issues.append(_issue(code="TOTAL_QUANTITY_MISMATCH", severity="review", category="quantity",
+                                 message=f"Items add up to {sum(quantities)} units. OCR read a printed total of "
+                                         f"{next(iter(expected_qty))}. Check quantities against the photo."))
+    for field, message in discrepancies(header, pages, items, complete):
+        issues.append(_issue(code="QR_HEADER_MISMATCH" if field else "QR_ITEM_COUNT_MISMATCH",
+                             severity="review", category="invoice", field=field, message=message))
     issues.extend(_invalid_numbers(header, HEADER_AMOUNTS, "Invoice"))
     if items and not missing_pages and not pending_batches and not failed_batches and not header.get("invoice_total"):
         priced = any(to_decimal(it.get(key)) is not None for it in items
@@ -389,10 +408,24 @@ def validate_group(
             item_issues.append(_issue(code="BATCH_LOOKS_LIKE_DATE", severity="review", category="medicine",
                                       field="batch_number", item_id=item["id"],
                                       message=f"{label} has a date-like batch ({batch}). Verify the batch and expiry columns."))
-        if expiry and not re.search(r"[0-9]{2}", expiry):
+        if expiry and re.fullmatch(r"\d{1,2}[./-]\d{2,4}\s+\d{1,2}[./-]\d{2,4}", expiry):
+            item_issues.append(_issue(code="MERGED_DATES", severity="error", category="medicine",
+                                      field="expiry_date", item_id=item["id"],
+                                      message=f"{label} has two expiry dates. Check manufacture and expiry separately."))
+        elif expiry and not re.search(r"[0-9]{2}", expiry):
             item_issues.append(_issue(code="UNREADABLE_EXPIRY", severity="review", category="medicine",
                                       field="expiry_date", item_id=item["id"],
                                       message=f"{label} has an unreadable expiry ({expiry}). Check the printed date."))
+
+        if expiry and item.get("manufacturing_date"):
+            made = parse_date_preserve_raw(item["manufacturing_date"])["normalized"]
+            expires = parse_date_preserve_raw(expiry)["normalized"]
+            if made and expires and made[:7] > expires[:7]:
+                item_issues.append(_issue(
+                    code="EXPIRY_BEFORE_MANUFACTURE", severity="error", category="medicine",
+                    field="expiry_date", item_id=item["id"],
+                    message=f"{label} expires before manufacture. Check both printed dates.",
+                ))
 
         # Quantity reconciliation when all three are present.
         inv_qty = to_decimal(item.get("invoice_quantity"))

@@ -289,6 +289,7 @@ def generate_and_store_export(
     generated_by: str,
     conn: Any = None,
     file_format: str = "csv",
+    partial: bool = False,
 ) -> dict[str, Any]:
     config.ensure_data_dirs()
     headers, rows = build_rows_for_template(
@@ -306,7 +307,7 @@ def generate_and_store_export(
     safe_inv = re.sub(r"[^a-zA-Z0-9_-]", "_", str(inv_no))[:60]
     export_id = db.new_id("exp")
     suffix = "_exact.csv" if file_format == "import" else ".xlsx" if is_excel else ".csv"
-    filename = f"{safe_inv}_MediFlow{suffix}"
+    filename = ("PARTIAL_" if partial else "") + f"{safe_inv}_MediFlow{suffix}"
     file_path = config.EXPORTS_DIR / f"{export_id}_{filename}"
     file_path.write_bytes(content)
 

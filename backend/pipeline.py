@@ -215,9 +215,11 @@ def _create_batches_for_group(conn: Any, group_id: str, group_pages: list[dict[s
                              [(batch_id, p["page_order"], group_id, p["id"]) for p in chunk])
 
 
-def process_session(session_id: str) -> dict[str, Any]:
+def process_session(session_id: str, *, grid: bool = False) -> dict[str, Any]:
     """Reuse the provider connection across both stages and load the final session once."""
     with client_scope() as (client, cfg):
+        if grid:
+            cfg = dict(cfg, extraction_mode="grid", single_pass=True)
         classify_and_group_session(session_id, ai_client=client, ai_cfg=cfg, load_detail=False,
                                    read_items=bool(cfg.get("single_pass")))
         return extract_session(session_id, ai_client=client, ai_cfg=cfg)
@@ -255,21 +257,47 @@ def classify_and_group_session(session_id: str, *, ai_client: Any = None, ai_cfg
 
 def _read_page(photo: dict[str, Any], client: Any, cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Read one photo once. Do not give the model any other invoice's header or rows."""
+    from backend import column_mapper
+    from backend.einvoice_qr import decode_einvoice_qr
+    from backend.prompts import GRID_PAGE_SYSTEM_PROMPT
+    from backend.schemas import TableGridResponse
+
+    grid_mode = cfg.get("extraction_mode") == "grid"
+    content = [
+        {"type": "text", "text": "Read the table and header from this photo." if grid_mode else
+         "Transcribe this single page as JSON. Set source_page to 1."},
+        {"type": "image_url", "image_url": {"url": image_file_to_data_url(photo["enhanced_path"])}},
+    ]
     parsed, meta = call_json_completion(
-        client, cfg, system_prompt=SINGLE_PAGE_SYSTEM_PROMPT,
-        user_content=[
-            {"type": "text", "text": "Transcribe this single page as JSON. Set source_page to 1."},
-            {"type": "image_url", "image_url": {"url": image_file_to_data_url(photo["enhanced_path"])}},
-        ],
-        schema_cls=SinglePageResponse, stage_label=f"invoice photo {photo['upload_order']}",
+        client, cfg, system_prompt=GRID_PAGE_SYSTEM_PROMPT if grid_mode else SINGLE_PAGE_SYSTEM_PROMPT,
+        user_content=content, schema_cls=TableGridResponse if grid_mode else SinglePageResponse,
+        stage_label=f"invoice photo {photo['upload_order']}",
     )
-    verify_discount_page(parsed, photo["enhanced_path"], meta)
+    layout = None
+    if grid_mode:
+        layout = column_mapper.layout_for(parsed)
+        try:
+            parsed = column_mapper.convert(parsed, layout["keys"])
+        except ValueError as exc:
+            raise AIExtractionError("Cannot align printed cells. Retry the page or use legacy extraction.") from exc
+    else:
+        verify_discount_page(parsed, photo["enhanced_path"], meta)
+    qr = decode_einvoice_qr(photo["enhanced_path"], photo.get("original_path"))
     # Keep the raw provider JSON for audit and reuse the same header on resume.
     from backend.ocr.field_extractor import extract_labeled_fields, extract_page_marker, reconcile_page_header
     from backend.ocr.table_extractor import reconcile_subtotal_folded_rows, reconcile_trade_prices
     local = _load_client_ocr_result(photo["id"], 1)
     if local:
-        changed = reconcile_page_header(parsed.header, extract_labeled_fields(local))
+        located = extract_labeled_fields(local)
+        changed = reconcile_page_header(parsed.header, located)
+        # A repeated invoice/due date is not evidence for a competing purchase
+        # order. Let the page with the actual reference supply it.
+        order = located.get("order_number")
+        if (order and parsed.header.order_number and parsed.header.order_number != order["value"]
+                and parsed.header.order_number in (parsed.header.invoice_date, parsed.header.due_date)
+                and order["confidence"] >= .9):
+            parsed.header.order_number = None
+            changed = True
         marker = extract_page_marker(local)
         if marker and (parsed.page_number != marker[0] or parsed.total_pages != marker[1]):
             parsed.page_number, parsed.total_pages = marker
@@ -278,9 +306,23 @@ def _read_page(photo: dict[str, Any], client: Any, cfg: dict[str, Any]) -> dict[
                 and any(line.text.lower().strip() in ("carry forward", "carried forward") for line in local.lines)):
             parsed.header.invoice_total = None
             changed = True
-        if reconcile_trade_prices(parsed.items, local) | reconcile_subtotal_folded_rows(parsed.items, local) or changed:
+        if not grid_mode and (reconcile_trade_prices(parsed.items, local) | reconcile_subtotal_folded_rows(parsed.items, local) or changed):
             meta["normalized_page"] = parsed.model_dump()
+    if grid_mode:
+        meta["normalized_page"] = parsed.model_dump()
     identity = parsed.identity().model_dump()
+    if local:
+        from backend.ocr.table_extractor import printed_total_quantity, rate_repair_candidates
+        if parsed.page_number == parsed.total_pages and parsed.total_pages:
+            qty = printed_total_quantity(local)
+            if qty:
+                identity["printed_quantity"] = qty
+        if not grid_mode and any(row.discount_amount for row in parsed.items):
+            meta["rate_candidates"] = rate_repair_candidates(parsed.items, local)
+    if qr:
+        identity["einvoice_qr"] = qr
+    if layout and parsed.items:
+        identity["layout"] = layout
     if parsed.printed_row_count is not None:
         identity["printed_row_count"] = parsed.printed_row_count
     row_nums = [int(it.row_number) for it in parsed.items if isinstance(it.row_number, int) and it.row_number > 0]
@@ -301,6 +343,11 @@ def _read_page(photo: dict[str, Any], client: Any, cfg: dict[str, Any]) -> dict[
 def _apply_page_reads(conn: Any, gid: str, reads: dict[str, Any], photos: dict[str, Any]) -> None:
     """Apply validated per-photo results only after grouping determines invoice page order."""
     batches = conn.execute("SELECT * FROM extraction_batches WHERE group_id=? ORDER BY batch_index", (gid,)).fetchall()
+    from backend import column_mapper
+    from backend.schemas import TableGridResponse
+
+    from backend.ocr.table_extractor import reconcile_invoice_quantity
+    previous, pending = [], []
     for batch in batches:
         pid, = db.json_loads(batch["photo_ids_json"])
         if pid not in reads:
@@ -308,6 +355,21 @@ def _apply_page_reads(conn: Any, gid: str, reads: dict[str, Any], photos: dict[s
         page_number, = db.json_loads(batch["page_numbers_json"])
         meta = reads[pid]
         parsed = SinglePageResponse.model_validate(meta.get("normalized_page") or meta.get("checked_page") or meta["raw_json"])
+        identity = photos[pid]["identity"]
+        layout = identity.get("layout")
+        if layout and "table_headers" in meta["raw_json"]:
+            grid = TableGridResponse.model_validate(meta["raw_json"])
+            skipped = column_mapper.exclude_section_totals(parsed, grid, layout["keys"], previous)
+            if skipped:
+                layout["section_totals"] = skipped
+                identity["printed_row_count"] = parsed.printed_row_count
+        previous.extend(row.model_dump() for row in parsed.items)
+        pending.append((batch, pid, page_number, parsed, identity, meta))
+    if len(pending) == len(batches):
+        reconcile_invoice_quantity([(p, ident, meta) for _, _, _, p, ident, meta in pending])
+    for batch, pid, page_number, parsed, identity, meta in pending:
+        if identity.get("quantity_repair") or (identity.get("layout") or {}).get("section_totals"):
+            conn.execute("UPDATE uploaded_photos SET identity_json=? WHERE id=?", (db.json_dumps(identity), pid))
         for row in parsed.items:
             row.source_page = page_number
         photo = {"id": pid, "identity_json": db.json_dumps(photos[pid]["identity"])}
@@ -675,6 +737,9 @@ def _maybe_escalate_groups(session_id: str | None, group_id: str | None, ai_clie
     """Auto-retry dense or math-mismatched invoice groups once using GEMINI_ESCALATION_MODEL, keeping the better result."""
     cfg = ai_cfg or config.get_ai_settings()
     esc_model = str(cfg.get("escalation_model") or "").strip()
+    if cfg.get("extraction_mode") == "grid":
+        # Full-page legacy retries would discard the positional data and saved layout.
+        return
     if cfg.get("provider") != "gemini" or not esc_model or esc_model == cfg.get("model"):
         return
     threshold = int(cfg.get("dense_row_threshold") or 10)
@@ -713,7 +778,8 @@ def _compare_escalation(gid, bid, ai_client, cfg):
             or any(it["manually_edited"] for it in group["items"])):
         return
     batch = next((b for b in group["batches"] if b["id"] == bid and b["status"] == "succeeded"), None)
-    if not batch:
+    if not batch or any(p["id"] in batch["photo_ids"] and (p.get("identity") or {}).get("layout")
+                        for p in group["pages"]):
         return
     pages = [(page["page_order"], dict(page, identity_json=db.json_dumps(page["identity"])))
              for page in group["pages"] if page["id"] in batch["photo_ids"] and not page["is_duplicate_of"]]
@@ -841,6 +907,11 @@ def _norm_compare(val: Any) -> str:
 
 
 def _ocr_equal(field: str, left: str, right: str) -> bool:
+    if field == "item_name":
+        # Preserve dosage numbers, decimal points and separators.
+        def name(text):
+            return re.sub(r"\s*([-\/])\s*", r"\1", " ".join(text.casefold().split()))
+        return name(left) == name(right)
     if field == "expiry_date":
         from backend.critical_fields import parse_date_preserve_raw
         a, b = (parse_date_preserve_raw(v)["normalized"] for v in (left, right))
@@ -902,6 +973,8 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
     vision_items = group.get("items") or []
     total_ocr_rows = 0
     all_ocr_rows: list[Any] = []
+    row_evidence = {}
+    page_sizes = {}
     all_reconciled: dict[str, tuple[dict[str, Any], str]] = {}
     engines_used: dict[str, str] = {}
     bypassed_server_ocr = 0
@@ -950,6 +1023,7 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
             bypassed_server_ocr += 1
         engines_used[photo_id] = "paddleocr-js" if ocr_result is local else server_engine.name
 
+        page_sizes[photo_id] = (ocr_result.height, photo_path == page.get("original_path"))
         pages_scanned += 1
         ocr_rows = extract_table_rows_from_ocr(ocr_result, photo_id=photo_id)
         total_ocr_rows += len(ocr_rows)
@@ -1014,6 +1088,14 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
                 )
             continue
         used_items.add(matched["id"])
+        disputes = {}
+        if orow.bbox and orow.source_photo_id in page_sizes:
+            height, original = page_sizes[orow.source_photo_id]
+            pad = (orow.bbox[3] - orow.bbox[1]) * .35
+            if height and 0 < pad < height * .08:
+                row_evidence[matched["id"]] = dict(
+                    band=[max(0, (orow.bbox[1]-pad)/height), min(1, (orow.bbox[3]+pad)/height)],
+                    photo=orow.source_photo_id, original=original, disputes=disputes)
         for ocr_attr, vis_key, label in (
             ("item_name_raw", "item_name", "item_name"),
             ("hsn_code_raw", "hsn_code", "hsn_code"),
@@ -1039,6 +1121,7 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
                 if to_decimal(o_val) is None or "%" in o_val:
                     continue
             if o_val and v_val and not _ocr_equal(label, o_val, v_val):
+                disputes[label] = o_val
                 item_label = matched.get("item_name") or f"Row {orow.row_number}"
                 row_conflicts.append((matched["id"], label,
                                       f"{item_label} (p.{orow.source_page}) · OCR '{o_val}' differs from the current value '{v_val}'."))
@@ -1178,6 +1261,7 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
             "total_pages": len(pages),
             "evidence_count": evidence_count,
             "ocr_rows": total_ocr_rows,
+            "row_evidence": row_evidence,
             "conflicts": len(conflicts),
             "row_conflicts": len(row_conflicts),
             "extra_row_candidates": len(extra_candidates),
@@ -1210,6 +1294,9 @@ def extract_session(session_id: str, *, ai_client: Any = None, ai_cfg: dict[str,
     for gid in gids:
         try:
             run_ocr_stage_for_group(gid, ocr_engine=ocr_engine)
+            if ai_client is not None and ai_cfg and ai_cfg.get("extraction_mode") == "grid":
+                from backend.row_reread import check_rows
+                check_rows(gid, ai_client, ai_cfg)
         except Exception as exc:
             logger.warning("Automatic OCR stage failed for group %s: %s", gid, exc)
     return db.get_session_detail(session_id) or {}
@@ -1364,17 +1451,18 @@ def _save_batch(conn: Any, job: dict[str, Any], parsed: MedicineBatchResponse, m
                     return True
         return False
 
+    from_grid = "table_headers" in meta["raw_json"]
     taxable_total_dec = to_decimal(updates.get("taxable_total") or current_header.get("taxable_total"))
     saved_items_data: list[dict[str, Any]] = []
     filtered_items: list[tuple[int, Any, dict[str, Any]]] = []
     for idx, item in enumerate(parsed.items, start=1):
         item_data = item.model_dump()
-        if _is_section_subtotal(item_data, saved_items_data):
+        if not from_grid and _is_section_subtotal(item_data, saved_items_data):
             continue
         # When a page has no product-code column, Gemini sometimes puts an 8-digit HSN into material_code.
         mat_code = str(item_data.get("material_code") or "").strip()
         hsn_code = str(item_data.get("hsn_code") or "").strip()
-        if mat_code and not hsn_code and _re.fullmatch(r"(?:21|29|30|33|34|38|39)\d{6}", mat_code):
+        if not from_grid and mat_code and not hsn_code and _re.fullmatch(r"(?:21|29|30|33|34|38|39)\d{6}", mat_code):
             item_data["hsn_code"] = mat_code
             item_data["material_code"] = None
         saved_items_data.append(item_data)
@@ -1402,7 +1490,7 @@ def _save_batch(conn: Any, job: dict[str, Any], parsed: MedicineBatchResponse, m
         d_pct = to_decimal(item_data.get("discount_percent"))
         d_amt = to_decimal(item_data.get("discount_amount"))
         if (
-            d_qty and d_rate and d_tax and d_amt
+            not from_grid and d_qty and d_rate and d_tax and d_amt
             and d_pct in (None, Decimal("0"))
             and abs(d_qty * d_rate - d_tax) <= Decimal("0.05")
             and abs(d_amt - d_rate) <= Decimal("0.01")
@@ -1410,7 +1498,7 @@ def _save_batch(conn: Any, job: dict[str, Any], parsed: MedicineBatchResponse, m
             item_data["discount_amount"] = None
         # Invoices like Zuventus print Taxable Value + CGST + SGST with no separate Net column.
         # Copy mathematically verified taxable_value into net_amount when Gemini omits it.
-        if not (item_data.get("net_amount") or "").strip() and item_data.get("taxable_value"):
+        if not from_grid and not (item_data.get("net_amount") or "").strip() and item_data.get("taxable_value"):
             tv = to_decimal(item_data["taxable_value"])
             rate = to_decimal(item_data.get("billing_rate") or item_data.get("purchase_rate"))
             qty = to_decimal(item_data.get("paid_quantity") or item_data.get("invoice_quantity"))
@@ -1629,6 +1717,83 @@ def require_editable(conn: Any, group_id: str):
     ).fetchone():
         raise HTTPException(409, "Cannot edit a processing or cancelled group.")
     return group
+
+
+def apply_layout(group_id, photo_id, decision, user):
+    """Remap a saved positional grid without a provider call or overwriting manual rows."""
+    from backend import column_mapper as mapper
+    from backend.critical_fields import validate_gstin_checksum
+    from backend.schemas import TableGridResponse
+
+    keys = decision.keys
+    if mapper.ambiguous(keys) or any(k not in mapper.CHOICES for k in keys) or "item_name" not in keys:
+        raise HTTPException(422, "Map one product description and use each field only once.")
+    with db.get_conn(write=True) as conn:
+        group = require_editable(conn, group_id)
+        if group["updated_at"] != decision.updated_at or group["status"] in ("approved", "exported"):
+            raise HTTPException(409, "Invoice changed or already approved. Reload before mapping.")
+        if conn.execute("SELECT 1 FROM scan_jobs WHERE session_id=? AND status='running'", (group["session_id"],)).fetchone():
+            raise HTTPException(409, "Wait for extraction to finish.")
+        page = conn.execute("""SELECT p.identity_json, ip.page_order FROM uploaded_photos p
+            JOIN invoice_pages ip ON ip.photo_id=p.id WHERE ip.group_id=? AND ip.role='invoice_page'
+            AND p.id=? AND p.is_duplicate_of IS NULL""", (group_id, photo_id)).fetchone()
+        batch = next((b for b in conn.execute("SELECT * FROM extraction_batches WHERE group_id=? AND status='succeeded'",
+                                             (group_id,)) if db.json_loads(b["photo_ids_json"]) == [photo_id]), None)
+        if not page or not batch or not batch["raw_response_json"]:
+            raise HTTPException(409, "No saved table for this page.")
+        identity = db.json_loads(page["identity_json"])
+        layout = identity.get("layout")
+        payload = db.json_loads(batch["raw_response_json"])
+        if not layout or layout["fingerprint"] != decision.fingerprint or "table_headers" not in payload:
+            raise HTTPException(409, "Table changed. Reload this scan.")
+        grid = TableGridResponse.model_validate(payload)
+        if mapper.fingerprint(grid.table_headers) != decision.fingerprint or len(grid.table_headers) != len(keys):
+            raise HTTPException(409, "Select all columns on the current table.")
+        try:
+            parsed = mapper.convert(grid, keys)
+        except ValueError as exc:
+            raise HTTPException(422, "This mapping does not describe the printed products.") from exc
+        earlier = [dict(r) for r in conn.execute(
+            "SELECT * FROM medicine_items WHERE group_id=? AND source_page<? ORDER BY source_page, item_order",
+            (group_id, page["page_order"]))]
+        skipped = mapper.exclude_section_totals(parsed, grid, keys, earlier)
+        if skipped != layout.get("section_totals", []):
+            raise HTTPException(409, "This mapping changes the set of product rows. Review the source before rescanning.")
+        if not parsed.items or not any(row.item_name for row in parsed.items):
+            raise HTTPException(422, "Check the description column.")
+        if keys != layout["keys"]:
+            existing = conn.execute("SELECT * FROM medicine_items WHERE batch_id=?", (batch["id"],)).fetchall()
+            if (len(existing) != len(parsed.items) or any(it["manually_edited"] for it in existing)
+                    or conn.execute("SELECT 1 FROM medicine_items WHERE group_id=? AND manually_edited=1", (group_id,)).fetchone()):
+                raise HTTPException(409, "Keep manual changes. Apply a different mapping to a new scan.")
+            # Updating only row fields preserves page order, IDs, header edits and audit data.
+            for it, row in zip(sorted(existing, key=lambda r: r["item_order"]), parsed.items):
+                conn.execute(f"""UPDATE medicine_items SET {', '.join(k+'=?' for k in ITEM_FIELDS)},
+                    row_number=?,row_warnings_json=?,updated_at=? WHERE id=?""",
+                    [*(getattr(row, k) for k in ITEM_FIELDS), row.row_number or it["item_order"],
+                     db.json_dumps(row.warnings), db.utc_now(), it["id"]])
+            conn.execute("DELETE FROM validation_issues WHERE group_id=? AND code IN ('OCR_ROW_CONFLICT','OCR_EXTRA_ROW_CANDIDATE')",
+                         (group_id,))
+            conn.execute("""INSERT INTO validation_issues
+                (id,group_id,code,severity,category,message,acknowledged,created_at)
+                VALUES (?,?,'OCR_RECHECK','review','invoice','Columns changed. Check the new rows against the photo.',0,?)""",
+                         (db.new_id("iss"), group_id, db.utc_now()))
+        if decision.remember:
+            gstin = norm_gstin(conn.execute("SELECT supplier_gstin FROM invoice_headers WHERE group_id=?", (group_id,)).fetchone()[0])
+            if not validate_gstin_checksum(gstin)[0] or gstin != norm_gstin(grid.header.supplier_gstin):
+                raise HTTPException(409, "A matching, valid supplier GSTIN is required to remember columns.")
+            inferred = mapper.map_header_titles(grid.table_headers)
+            saved_keys = [None if key == "ignore" and inferred[i] is None
+                          and not any((r[i] or "").strip() for r in grid.rows) else key
+                          for i, key in enumerate(keys)]
+            conn.execute("""INSERT OR REPLACE INTO invoice_layouts
+                (gstin,fingerprint,titles,mapping,confirmed_by,updated_at) VALUES(?,?,?,?,?,?)""",
+                (gstin, decision.fingerprint, db.json_dumps(grid.table_headers), db.json_dumps(saved_keys), user, db.utc_now()))
+        layout.update(keys=keys, unresolved=[], confirmed=True)
+        conn.execute("UPDATE uploaded_photos SET identity_json=? WHERE id=?", (db.json_dumps(identity), photo_id))
+        _validate_in_conn(conn, group_id)
+    refresh_page_evidence(group_id)
+    return db.get_group_detail(group_id)
 
 
 def _completed_photos(conn: Any, group_id: str) -> set[str]:

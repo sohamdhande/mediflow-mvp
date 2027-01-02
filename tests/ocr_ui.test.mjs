@@ -162,3 +162,19 @@ test('mobile review groups repeated checks, labels quantities and offers the OCR
   assert.match(elements.evidenceList.innerHTML,/Other readings \(1\)/);
   assert.equal(elements.approveGroupBtn.disabled,true);
 });
+
+test('unmapped columns expand safely and partial exports remain visible', () => {
+  const {run,elements} = ui();
+  run(`renderInvoiceLayouts({status:'review',pages:[{id:'p',role:'invoice_page',page_order:1,
+    identity:{layout:{unresolved:[0],titles:['<Qty>'],keys:[null],sample:['<x>']}}}],
+    layout_choices:['paid_quantity','ignore'],missing_pages:[2]})`);
+  const markup = elements.invoiceLayouts.innerHTML;
+  assert.match(markup,/&lt;Qty&gt;/);
+  assert.match(markup,/&lt;x&gt;/);
+  assert.match(markup,/details open/);
+  assert.match(markup,/1 column to check/);
+  assert.match(markup,/PARTIAL/);
+  run("renderInvoiceLayouts({status:'approved',pages:[]})");
+  assert.equal(elements.invoiceLayouts.hidden,true);
+  assert.equal(elements.invoiceLayouts.innerHTML,'');
+});

@@ -36,6 +36,7 @@ from backend.review_policy import CORRECTION_REQUIRED
 from backend.preprocess import normalize_image
 from backend.schemas import (
     ApproveGroupRequest,
+    LayoutDecision,
     CreateGroupRequest,
     MedicineItemPayload,
     MergeGroupsRequest,
@@ -375,6 +376,8 @@ def _process_saved_scan(sid: str, mode: str) -> None:
             pipeline.classify_and_group_session(sid)
         elif has_groups:
             pipeline.extract_session(sid)
+        elif mode == "grid":
+            pipeline.process_session(sid, grid=True)
         else:
             pipeline.process_session(sid)
     except HTTPException as exc:
@@ -390,7 +393,7 @@ def _process_saved_scan(sid: str, mode: str) -> None:
 
 @app.post("/api/sessions/{session_id}/process", status_code=202)
 def process_saved_scan(session_id: str, request: Request, tasks: BackgroundTasks,
-                       mode: str = Query("scan", pattern="^(group|scan)$"),
+                       mode: str = Query("scan", pattern="^(group|scan|grid)$"),
                        _user: dict[str, str] = Depends(scan_user)):
     verify_same_origin(request)
     with db.get_conn(write=True) as conn:
@@ -959,6 +962,25 @@ def update_item_route(
         _resolve_item_page(conn, group_id, data)
         set_clause = ", ".join(f"{k} = ?" for k in data) + ", manually_edited = 1, updated_at = ?"
         conn.execute(f"UPDATE medicine_items SET {set_clause} WHERE id = ?", [*data.values(), db.utc_now(), item_id])
+        # A manual edit should resolve a matching observation immediately. A
+        # different correction still needs review against the current photo.
+        run = conn.execute("SELECT summary_json FROM ocr_runs WHERE group_id=?", (group_id,)).fetchone()
+        if run:
+            evidence = db.json_loads(run[0], {}).get("row_evidence", {}).get(item_id, {})
+            current = conn.execute("SELECT * FROM medicine_items WHERE id=?", (item_id,)).fetchone()
+            for field, observed in evidence.get("disputes", {}).items():
+                if field not in data or not observed or not current[field]:
+                    continue
+                if evidence.get("photo") != current["source_photo_id"]:
+                    continue
+                if pipeline._ocr_equal(field, observed, current[field]):
+                    conn.execute("DELETE FROM validation_issues WHERE item_id=? AND field=? AND code='OCR_ROW_CONFLICT'",
+                                 (item_id, field))
+                else:
+                    conn.execute("""UPDATE validation_issues SET message=? WHERE item_id=? AND field=?
+                                    AND code='OCR_ROW_CONFLICT'""",
+                                 (f"{current['item_name']} · {field.replace('_', ' ')} · OCR read '{observed}'. "
+                                  f"The current value is '{current[field]}'.", item_id, field))
         conn.execute("""UPDATE validation_issues SET acknowledged=0, acknowledged_by=NULL, acknowledged_at=NULL
                         WHERE group_id=? AND (item_id=? OR item_id IS NULL)""", (group_id, item_id))
         pipeline._validate_in_conn(conn, group_id)
@@ -1007,6 +1029,27 @@ def acknowledge_issue_route(
                         WHERE id=? AND status IN ('error','review','verified')""",
                      (pipeline.open_issue_status(conn, gid), db.utc_now(), gid))
     return db.get_group_detail(gid) or {}
+
+
+@app.get("/api/items/{item_id}/source")
+def item_source(item_id: str, _user: dict[str, str] = Depends(scan_user)):
+    from backend.row_reread import crop_bytes
+    with db.get_conn() as conn:
+        row = conn.execute("""SELECT r.summary_json, p.* FROM medicine_items m
+            JOIN ocr_runs r ON r.group_id=m.group_id JOIN uploaded_photos p ON p.id=m.source_photo_id
+            WHERE m.id=?""", (item_id,)).fetchone()
+    source = db.json_loads(row["summary_json"], {}).get("row_evidence", {}).get(item_id) if row else None
+    raw = crop_bytes(row, source) if source and source["photo"] == row["id"] else None
+    if not raw:
+        raise HTTPException(404, "Source row unavailable.")
+    return Response(raw, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+
+
+@app.put("/api/groups/{group_id}/layouts/{photo_id}")
+def map_invoice_columns(group_id: str, photo_id: str, payload: LayoutDecision, request: Request,
+                        user: dict[str, str] = Depends(scan_user)):
+    verify_same_origin(request)
+    return pipeline.apply_layout(group_id, photo_id, payload, user["username"])
 
 
 @app.post("/api/groups/{group_id}/approve")
@@ -1136,6 +1179,7 @@ def export_group_route(
             supplier=supplier,
             generated_by=user["username"],
             file_format=format,
+            partial=bool(group.get("missing_pages")),
             conn=conn,
         )
     return Response(
