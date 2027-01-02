@@ -37,7 +37,7 @@ def _score(image: Image.Image, binary: str) -> tuple[int, int]:
     return len(words) + 5 * hits, hits
 
 
-def reading_rotation(image: Image.Image) -> tuple[int, str | None]:
+def reading_rotation(image: Image.Image, *, preferred_angle: int | None = None) -> tuple[int, str | None]:
     """Return counterclockwise degrees and a preprocessing note. Prefer no rotation on ties."""
     if max(image.size) < 700:
         return 0, None
@@ -49,7 +49,10 @@ def reading_rotation(image: Image.Image) -> tuple[int, str | None]:
     sample.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
     scores = {}
     timed_out = []
-    for angle in (0, 90, 270, 180):
+    angles = [0, 90, 270, 180]
+    if preferred_angle in (90, 180, 270):
+        angles = [preferred_angle, *[a for a in angles if a != preferred_angle]]
+    for angle in angles:
         try:
             scores[angle] = _score(sample.rotate(angle, expand=True) if angle else sample, binary)
         except (OSError, subprocess.SubprocessError, ValueError) as exc:

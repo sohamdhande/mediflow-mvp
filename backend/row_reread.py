@@ -5,8 +5,10 @@ import base64
 import io
 import json
 import logging
+import re
+from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import model_validator
 
 from backend import db
@@ -20,11 +22,42 @@ RECHECK = frozenset((*ROW_AMOUNTS, "item_name", "batch_number", "expiry_date", "
 AUTO = frozenset(("ptr", "mrp", "item_name"))
 
 
+def _detected_rotation(page) -> int:
+    notes = page.get("preprocess_notes")
+    if notes is None and page.get("preprocess_notes_json"):
+        notes = db.json_loads(page["preprocess_notes_json"], [])
+    for note in notes or []:
+        m = re.search(r"Rotated (\d+)° counterclockwise", str(note))
+        if m and int(m.group(1)) in (90, 180, 270):
+            return int(m.group(1))
+    return 0
+
+
 def crop_bytes(page, evidence):
-    path = page["original_path" if evidence["original"] else "enhanced_path"]
+    page = dict(page)
     top, bottom = evidence["band"]
     if not 0 <= top < bottom <= 1 or bottom - top > .35:
         return None
+    enh_path = page.get("enhanced_path")
+    orig_path = page.get("original_path")
+    # Prefer the full-resolution rotated original when OCR ran on the downscaled enhanced copy.
+    if not evidence["original"] and orig_path and enh_path and Path(orig_path).is_file() and Path(enh_path).is_file():
+        try:
+            with Image.open(enh_path) as enh:
+                ew, eh = enh.size
+            with Image.open(orig_path) as orig:
+                ImageOps.exif_transpose(orig, in_place=True)
+                angle = _detected_rotation(page)
+                rotated = orig.rotate(angle, expand=True) if angle else orig
+                rw, rh = rotated.size
+                if rw > ew and rh > eh and abs((rw / max(rh, 1)) - (ew / max(eh, 1))) < 0.02:
+                    bounds = (0, int(rh * top), rw, min(rh, int(rh * bottom) + 1))
+                    out = io.BytesIO()
+                    rotated.crop(bounds).convert("RGB").save(out, format="JPEG", quality=94)
+                    return out.getvalue()
+        except Exception:
+            pass
+    path = page["original_path" if evidence["original"] else "enhanced_path"]
     with Image.open(path) as image:
         bounds = (0, int(image.height * top), image.width, min(image.height, int(image.height * bottom) + 1))
         out = io.BytesIO()
@@ -87,15 +120,29 @@ def supported_change(field, current, candidate, observed):
     return to_decimal(candidate) is not None and to_decimal(candidate) == to_decimal(observed) and to_decimal(candidate) > 0
 
 
+def _priority_key(item, issues_by_item):
+    item_issues = issues_by_item.get(item["id"], [])
+    has_error = any(i["severity"] == "error" for i in item_issues)
+    fields = {i["field"] for i in item_issues}
+    numeric_or_id = bool(fields & (set(ROW_AMOUNTS) | {"hsn_code", "batch_number", "expiry_date"}))
+    return (0 if has_error else 1, 0 if numeric_or_id else 1, item.get("source_page") or 9999, item.get("item_order") or 0)
+
+
 def check_rows(gid, client, cfg):
     from backend.pipeline import _validate_in_conn
-    limit = min(3, max(0, int(cfg.get("row_rereads", 0))))
+    base_limit = max(0, int(cfg.get("row_rereads", 0)))
     group = db.get_group_detail(gid)
-    if not limit or not group or group["approvals"] or group["status"] not in ("review", "error"):
+    if not base_limit or not group or group["approvals"] or group["status"] not in ("review", "error"):
         return
+    limit = min(8, max(base_limit, len(group["pages"])))
     evidence = (group.get("ocr_summary") or {}).get("row_evidence", {})
     pages = {p["id"]: p for p in group["pages"]}
-    for item in group["items"]:
+    issues_by_item: dict[str, list[dict]] = {}
+    for issue in group["issues"]:
+        if not issue["acknowledged"] and issue.get("item_id") and issue.get("field") in RECHECK:
+            issues_by_item.setdefault(issue["item_id"], []).append(issue)
+    ordered_items = sorted(group["items"], key=lambda it: _priority_key(it, issues_by_item))
+    for item in ordered_items:
         iid = item["id"]
         page = pages.get(item["source_photo_id"])
         source = evidence.get(iid)

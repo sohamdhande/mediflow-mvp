@@ -50,7 +50,9 @@ def normalize_image(raw: bytes, max_dim: int = 2400) -> tuple[str, str]:
         raise HTTPException(status_code=400, detail="One uploaded file is not a valid or safe image.") from exc
 
 
-def preprocess_and_store(raw: bytes, photo_id: str, original_ext: str = ".jpg", *, digest: str | None = None) -> dict[str, Any]:
+def preprocess_and_store(
+    raw: bytes, photo_id: str, original_ext: str = ".jpg", *, digest: str | None = None, preferred_angle: int | None = None
+) -> dict[str, Any]:
     """Stage 1: Preserve original image and generate an OCR-enhanced copy without cropping columns."""
     config.ensure_data_dirs()
     sha256 = digest or compute_sha256(raw)
@@ -77,7 +79,11 @@ def preprocess_and_store(raw: bytes, photo_id: str, original_ext: str = ".jpg", 
             if enhanced.size != (width, height):
                 notes.append(f"Resized from {width}x{height} to {enhanced.size[0]}x{enhanced.size[1]}")
 
-            rotation, note = reading_rotation(enhanced)
+            rotation, note = (
+                reading_rotation(enhanced, preferred_angle=preferred_angle)
+                if preferred_angle is not None
+                else reading_rotation(enhanced)
+            )
             if rotation:
                 enhanced = enhanced.rotate(rotation, expand=True)
             if note:
@@ -103,6 +109,7 @@ def preprocess_and_store(raw: bytes, photo_id: str, original_ext: str = ".jpg", 
                 "height": height,
                 "original_path": str(original_path),
                 "enhanced_path": str(enhanced_path),
+                "rotation_angle": rotation,
                 "notes": notes,
             }
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:

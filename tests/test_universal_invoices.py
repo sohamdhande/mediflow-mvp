@@ -489,3 +489,109 @@ def test_template_format_options_and_default_grid_mode(client, monkeypatch):
     assert row_map2["Disc %"] == "54.00"
     assert row_map2["Billing_Rate"] == "10"
     assert row_map2["CGST_Amt"] == "2.5"
+
+
+def test_five_page_optimizations_headers_totals_orientation_and_priority(tmp_path, monkeypatch):
+    import io
+    from PIL import Image
+    from backend import orientation, row_reread, schemas
+
+    # 1. Preferred angle is tried first (fast early exit on sideways 5-page stacks).
+    tried = []
+    monkeypatch.setattr(orientation.shutil, "which", lambda _name: "/usr/bin/tesseract")
+    def fake_score(img, _binary):
+        # Record angle by aspect ratio/size isn't enough; use call order check via count.
+        tried.append(img.size)
+        return (120, 12) if len(tried) == 1 else (10, 1)
+    monkeypatch.setattr(orientation, "_score", fake_score)
+    angle, _ = orientation.reading_rotation(Image.new("RGB", (800, 1200)), preferred_angle=90)
+    assert angle == 90 and len(tried) == 1
+
+    # 2. Full-res rotated original crop is preferred over downscaled enhanced JPEG.
+    orig_path = tmp_path / "orig.jpg"
+    enh_path = tmp_path / "enh.jpg"
+    Image.new("RGB", (2400, 3200), (255, 255, 255)).save(orig_path, "JPEG")
+    Image.new("RGB", (1600, 1200), (255, 255, 255)).save(enh_path, "JPEG")
+    cropped = row_reread.crop_bytes(
+        {"original_path": str(orig_path), "enhanced_path": str(enh_path), "preprocess_notes": ["Rotated 90° counterclockwise"]},
+        {"original": False, "band": [0.4, 0.5]},
+    )
+    with Image.open(io.BytesIO(cropped)) as cim:
+        assert cim.size == (3200, 241)
+
+    # 3. Priority puts page-4 error & HSN issues ahead of page-1 item_name warnings.
+    items = [
+        {"id": "i1", "source_page": 1, "item_order": 1},
+        {"id": "i2", "source_page": 4, "item_order": 1},
+        {"id": "i3", "source_page": 4, "item_order": 2},
+    ]
+    issues = {
+        "i1": [{"severity": "review", "field": "item_name"}],
+        "i2": [{"severity": "review", "field": "hsn_code"}],
+        "i3": [{"severity": "error", "field": "net_amount"}],
+    }
+    ordered = sorted(items, key=lambda it: row_reread._priority_key(it, issues))
+    assert [it["id"] for it in ordered] == ["i3", "i2", "i1"]
+
+    # 4. 5-page grid scan shares page-1 table_headers & effort_override='low', handles faint p.5 page_number & p.4 inv typo.
+    headers = ["Product Name", "Batch", "Qty", "Billing Rate", "Taxable", "Total"]
+    seen_calls = []
+
+    def fake_completion(_client, cfg, *, system_prompt, user_content, schema_cls, stage_label, **_kw):
+        idx = int(stage_label.split()[-1])
+        seen_calls.append((idx, cfg.get("effort_override"), user_content[0]["text"]))
+        is_last = idx == 5
+        hdr = {
+            "supplier_name": "FivePage Pharma",
+            "supplier_gstin": "27AAACM4100C1Z9",
+            "invoice_number": "INV/5P/01",
+            "invoice_date": "02-01-2027",
+            "taxable_total": "500.00" if is_last else "100.00",
+            "invoice_total": "525.00" if is_last else "105.00",
+        }
+        payload = {
+            "doc_type": "totals" if is_last else ("invoice_header" if idx == 1 else "continuation"),
+            "page_number": None if is_last else idx,
+            "total_pages": None if is_last else 5,
+            "header": hdr,
+            "table_headers": headers,
+            "rows": [[f"Med {idx}", f"B00{idx}", "1", "100.00", "100.00", "105.00"]],
+            "printed_row_count": 1,
+        }
+        return schemas.TableGridResponse.model_validate(payload), {
+            "provider": "gemini", "model": "test", "attempt_count": 1, "prompt_tokens": 10, "completion_tokens": 10, "raw_json": payload,
+        }
+
+    monkeypatch.setattr(pipeline, "call_json_completion", fake_completion)
+    monkeypatch.setattr("backend.einvoice_qr.decode_einvoice_qr", lambda *_a, **_kw: None)
+    monkeypatch.setattr(pipeline, "_load_client_ocr_result", lambda *_a, **_kw: None)
+    files = [(f"p{i}.jpg", "image/jpeg", make_jpeg(marker=i)) for i in range(1, 6)]
+    sid, _ = pipeline.create_session_with_photos(files=files, created_by="tester")
+    detail = pipeline.classify_and_group_session(sid, ai_client=object(), ai_cfg=dict(FAKE_CFG, extraction_mode="grid"), read_items=True)
+    assert len(seen_calls) == 5
+    # Page 1 had no hint/override; pages 2..5 received page-1 header_hint and effort_override='low'.
+    by_idx = {idx: (eff, txt) for idx, eff, txt in seen_calls}
+    assert by_idx[1][0] is None
+    for idx in (2, 3, 4, 5):
+        assert by_idx[idx][0] == "low"
+        assert "Product Name" in by_idx[idx][1]
+    assert len(detail["groups"]) == 1
+    grp = detail["groups"][0]
+    assert len(grp["items"]) == 5
+    # Faint p.5 page_number=None still replaced p.1 subtotal with full invoice totals!
+    assert grp["header"]["taxable_total"] == "500.00"
+    assert grp["header"]["invoice_total"] == "525.00"
+
+    # 5. Initial single-page _save_batch flags 1-digit invoice_number mismatch instead of dropping the page.
+    with db.get_conn(write=True) as conn:
+        batch_id = grp["batches"][3]["id"]
+        photo_id = grp["pages"][3]["id"]
+        parsed_mismatch = schemas.SinglePageResponse.model_validate({
+            "doc_type": "continuation", "page_number": 4, "total_pages": 5,
+            "header": {"invoice_number": "INV/5P/09"},
+            "items": [{"source_page": 4, "row_number": 4, "item_name": "Med 4", "batch_number": "B004", "paid_quantity": "1", "billing_rate": "100.00", "taxable_value": "100.00", "net_amount": "105.00"}],
+        })
+        pipeline._save_batch(conn, {"id": batch_id, "group_id": grp["id"], "pages": [(4, {"id": photo_id, "identity_json": "{}"})]}, parsed_mismatch, {"provider": "gemini", "model": "test", "prompt_tokens": 0, "completion_tokens": 0, "raw_json": {}})
+    refreshed = db.get_group_detail(grp["id"])
+    assert len(refreshed["items"]) == 5
+    assert any(i["code"] == "OCR_AI_CONFLICT" and i["field"] == "invoice_number" for i in refreshed["issues"])

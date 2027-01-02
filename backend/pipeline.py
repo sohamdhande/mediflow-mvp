@@ -109,6 +109,7 @@ def create_session_with_photos(
     prepared: dict[str, tuple[str, dict[str, Any]]] = {}
 
     prepared_rows: list[tuple[Any, ...]] = []
+    last_angle: int | None = None
     saved = False
     try:
         for order, (filename, _content_type, raw) in enumerate(files, start=1):
@@ -119,7 +120,9 @@ def create_session_with_photos(
                 dup_of, prep = prepared[digest]
             else:
                 dup_of = None
-                prep = preprocess_and_store(raw, photo_id, original_ext=ext, digest=digest)
+                prep = preprocess_and_store(raw, photo_id, original_ext=ext, digest=digest, preferred_angle=last_angle)
+                if prep.get("rotation_angle") in (90, 180, 270):
+                    last_angle = prep["rotation_angle"]
                 prepared[digest] = (photo_id, prep)
             prepared_rows.append(
                 (
@@ -255,7 +258,14 @@ def classify_and_group_session(session_id: str, *, ai_client: Any = None, ai_cfg
     return (db.get_session_detail(session_id) or {}) if load_detail else {}
 
 
-def _read_page(photo: dict[str, Any], client: Any, cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _read_page(
+    photo: dict[str, Any],
+    client: Any,
+    cfg: dict[str, Any],
+    *,
+    header_hint: list[str] | None = None,
+    effort_override: str | None = None,
+) -> dict[str, dict[str, Any]]:
     """Read one photo once. Do not give the model any other invoice's header or rows."""
     from backend import column_mapper
     from backend.einvoice_qr import decode_einvoice_qr
@@ -263,13 +273,24 @@ def _read_page(photo: dict[str, Any], client: Any, cfg: dict[str, Any]) -> dict[
     from backend.schemas import TableGridResponse
 
     grid_mode = cfg.get("extraction_mode") == "grid"
+    prompt_text = (
+        "Read the table and header from this photo."
+        if grid_mode
+        else "Transcribe this single page as JSON. Set source_page to 1."
+    )
+    if grid_mode and header_hint:
+        prompt_text += (
+            " If this page continues the same table or omits repeated column headings, reuse these exact columns in order: "
+            + db.json_dumps(header_hint)
+            + ". If this photo belongs to a different invoice with its own headings, read its own printed headings verbatim."
+        )
     content = [
-        {"type": "text", "text": "Read the table and header from this photo." if grid_mode else
-         "Transcribe this single page as JSON. Set source_page to 1."},
+        {"type": "text", "text": prompt_text},
         {"type": "image_url", "image_url": {"url": image_file_to_data_url(photo["enhanced_path"])}},
     ]
+    call_cfg = dict(cfg, effort_override=effort_override) if effort_override else cfg
     parsed, meta = call_json_completion(
-        client, cfg, system_prompt=GRID_PAGE_SYSTEM_PROMPT if grid_mode else SINGLE_PAGE_SYSTEM_PROMPT,
+        client, call_cfg, system_prompt=GRID_PAGE_SYSTEM_PROMPT if grid_mode else SINGLE_PAGE_SYSTEM_PROMPT,
         user_content=content, schema_cls=TableGridResponse if grid_mode else SinglePageResponse,
         stage_label=f"invoice photo {photo['upload_order']}",
     )
@@ -428,7 +449,20 @@ def _classify_photos(session_id: str, photo_rows: list[dict[str, Any]], ai_clien
         return identities
 
     if read_items:
-        results = ordered_jobs(lambda photo: _read_page(photo, ai_client, ai_cfg), unique_photos)
+        if ai_cfg.get("extraction_mode") == "grid" and len(unique_photos) >= 2:
+            first_res = _read_page(unique_photos[0], ai_client, ai_cfg)
+            hint_headers = (first_res[unique_photos[0]["id"]].get("layout") or {}).get("titles") or None
+            rest = ordered_jobs(
+                lambda photo: _read_page(
+                    photo, ai_client, ai_cfg,
+                    header_hint=hint_headers,
+                    effort_override="low" if hint_headers else None,
+                ),
+                unique_photos[1:],
+            )
+            results = [first_res, *rest]
+        else:
+            results = ordered_jobs(lambda photo: _read_page(photo, ai_client, ai_cfg), unique_photos)
     else:
         results = ordered_jobs(classify_chunk, range(0, len(unique_photos), batch_size))
     for identities in results:
@@ -1388,11 +1422,20 @@ def _save_batch(conn: Any, job: dict[str, Any], parsed: MedicineBatchResponse, m
     extracted_header = parsed.header.model_dump()
     # Only initial per-photo reads can supersede a page subtotal. A batch
     # retry must never replace an operator's corrected header.
+    cur_tax_dec = to_decimal(current_header.get("taxable_total"))
+    new_tax_dec = to_decimal(extracted_header.get("taxable_total"))
+    higher_full_total = bool(
+        parsed.header.invoice_total
+        and new_tax_dec is not None
+        and cur_tax_dec is not None
+        and new_tax_dec > cur_tax_dec
+    )
     final_summary = (
         isinstance(parsed, SinglePageResponse) and default_page > 1
         and parsed.header.invoice_total and (
             parsed.doc_type == "totals"
             or (parsed.page_number and parsed.page_number == parsed.total_pages)
+            or higher_full_total
         )
     )
     updates: dict[str, Any] = {}
@@ -1410,7 +1453,22 @@ def _save_batch(conn: Any, job: dict[str, Any], parsed: MedicineBatchResponse, m
     for field, normalize in (("supplier_gstin", norm_gstin), ("invoice_number", norm_invoice_no)):
         known, found = normalize(current_header.get(field)), normalize(extracted_header.get(field))
         if known and found and known != found:
-            raise AIExtractionError(f"Extracted {field} conflicts with this invoice. Check page assignment.")
+            if isinstance(parsed, SinglePageResponse):
+                # Keep all pages of a multi-page invoice intact when one page misreads a digit; flag for review.
+                conn.execute(
+                    """INSERT INTO validation_issues
+                       (id, group_id, item_id, code, severity, category, field, message, acknowledged, created_at)
+                       VALUES (?, ?, NULL, 'OCR_AI_CONFLICT', 'review', 'invoice', ?, ?, 0, ?)""",
+                    (
+                        db.new_id("iss"),
+                        group_id,
+                        field,
+                        f"Page {default_page} read {field} as '{extracted_header.get(field)}' vs '{current_header.get(field)}'. Verify page assignment.",
+                        now,
+                    ),
+                )
+            else:
+                raise AIExtractionError(f"Extracted {field} conflicts with this invoice. Check page assignment.")
 
     if "supplier_gstin" in updates:
         supplier = _find_matching_supplier(conn, updates["supplier_gstin"])

@@ -727,9 +727,18 @@ async function uploadSession(autoProcess) {
       const mod = skipLocal || fresh.groups.length ? null : await loadPaddleModule();
       if (mod && (await mod.getOcrEngineStatus()).installed) {
         setBusy(true, 'Starting local OCR…');
+        const ocrStartedAt = Date.now();
         results = await mod.runLocalOcrOnQueue(files, {
           photos: fresh.photos,
-          onPageProgress: ({current,total}) => setBusy(true, `Local OCR ${current}/${total}…`),
+          onPageProgress: ({current,total}) => {
+            const done = Math.max(0, current - 1);
+            let eta = '';
+            if (done > 0 && total > done) {
+              const secLeft = Math.max(1, Math.round(((Date.now() - ocrStartedAt) / done) * (total - done) / 1000));
+              eta = ` · ~${secLeft}s left`;
+            }
+            setBusy(true, `Local OCR ${current}/${total}${eta}`);
+          },
         });
         renderOcrStatus(await mod.getOcrEngineStatus());
       }
