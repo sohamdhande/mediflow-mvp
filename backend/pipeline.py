@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -264,20 +265,28 @@ def _read_page(photo: dict[str, Any], client: Any, cfg: dict[str, Any]) -> dict[
     )
     verify_discount_page(parsed, photo["enhanced_path"], meta)
     # Keep the raw provider JSON for audit and reuse the same header on resume.
-    from backend.ocr.field_extractor import extract_labeled_fields, reconcile_page_header
-    from backend.ocr.table_extractor import reconcile_trade_prices
+    from backend.ocr.field_extractor import extract_labeled_fields, extract_page_marker, reconcile_page_header
+    from backend.ocr.table_extractor import reconcile_subtotal_folded_rows, reconcile_trade_prices
     local = _load_client_ocr_result(photo["id"], 1)
     if local:
         changed = reconcile_page_header(parsed.header, extract_labeled_fields(local))
+        marker = extract_page_marker(local)
+        if marker and (parsed.page_number != marker[0] or parsed.total_pages != marker[1]):
+            parsed.page_number, parsed.total_pages = marker
+            changed = True
         if (parsed.page_number and parsed.total_pages and parsed.page_number < parsed.total_pages
                 and any(line.text.lower().strip() in ("carry forward", "carried forward") for line in local.lines)):
             parsed.header.invoice_total = None
             changed = True
-        if reconcile_trade_prices(parsed.items, local) or changed:
+        if reconcile_trade_prices(parsed.items, local) | reconcile_subtotal_folded_rows(parsed.items, local) or changed:
             meta["normalized_page"] = parsed.model_dump()
     identity = parsed.identity().model_dump()
     if parsed.printed_row_count is not None:
         identity["printed_row_count"] = parsed.printed_row_count
+    row_nums = [int(it.row_number) for it in parsed.items if isinstance(it.row_number, int) and it.row_number > 0]
+    if row_nums:
+        identity["first_row_number"] = min(row_nums)
+        identity["last_row_number"] = max(row_nums)
     # Cache by session-specific photo ID so failed sibling requests can be resumed.
     with db.get_conn(write=True) as conn:
         updated = conn.execute("UPDATE uploaded_photos SET identity_json=? WHERE id=?",
@@ -445,10 +454,20 @@ def _classify_photos(session_id: str, photo_rows: list[dict[str, Any]], ai_clien
                 ),
             )
 
+            active_group_photos = [p for p in g["photos"] if not p.get("is_duplicate_of") and not g["is_non_invoice"]]
+            page_nums = [(p.get("identity") or {}).get("page_number") for p in active_group_photos]
+            first_rows = [(p.get("identity") or {}).get("first_row_number") for p in active_group_photos]
+            resolve_by_rows = (
+                len(active_group_photos) >= 2
+                and len(set(page_nums)) < len(active_group_photos)
+                and all(isinstance(r, int) for r in first_rows)
+                and len(set(first_rows)) == len(active_group_photos)
+            )
             group_pages_meta: list[dict[str, Any]] = []
             for order_idx, p in enumerate(g["photos"], start=1):
                 ident = p.get("identity") or {}
                 role = "non_invoice" if g["is_non_invoice"] else "invoice_page"
+                printed_num = order_idx if (resolve_by_rows and role == "invoice_page" and not p.get("is_duplicate_of")) else ident.get("page_number")
                 conn.execute(
                     """
                     INSERT INTO invoice_pages
@@ -460,7 +479,7 @@ def _classify_photos(session_id: str, photo_rows: list[dict[str, Any]], ai_clien
                         gid,
                         p["id"],
                         order_idx,
-                        ident.get("page_number"),
+                        printed_num,
                         ident.get("total_pages"),
                         role,
                     ),
@@ -827,7 +846,7 @@ def _ocr_equal(field: str, left: str, right: str) -> bool:
         a, b = (parse_date_preserve_raw(v)["normalized"] for v in (left, right))
         if a and b:
             return a == b
-    elif field not in ("batch_number", "item_name"):
+    elif field not in ("batch_number", "item_name", "hsn_code"):
         a, b = to_decimal(left), to_decimal(right)
         if a is not None and b is not None:
             return a == b
@@ -997,6 +1016,7 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
         used_items.add(matched["id"])
         for ocr_attr, vis_key, label in (
             ("item_name_raw", "item_name", "item_name"),
+            ("hsn_code_raw", "hsn_code", "hsn_code"),
             ("invoice_quantity_raw", "invoice_quantity", "invoice_quantity"),
             ("paid_quantity_raw", "paid_quantity", "paid_quantity"),
             ("bonus_quantity_raw", "bonus_quantity", "bonus_quantity"),
@@ -1012,6 +1032,8 @@ def run_ocr_stage_for_group(group_id: str, *, ocr_engine: Any = None) -> dict[st
                 # Cell-only rows may wrap or contain a neighbouring pack/HSN.
                 # Compare the complete first word only, never infer a full name.
                 o_val, v_val = o_val.split()[0], v_val.split()[0]
+            if label == "hsn_code" and not re.fullmatch(r"\d{4}|\d{6}|\d{8}", o_val):
+                continue
             # A merged band such as "08/2028 0.00 249.50" is not a competing price.
             if label in {"invoice_quantity", "paid_quantity", "bonus_quantity", "mrp", "ptr", "net_amount"}:
                 if to_decimal(o_val) is None or "%" in o_val:
@@ -1310,8 +1332,55 @@ def _save_batch(conn: Any, job: dict[str, Any], parsed: MedicineBatchResponse, m
                          (supplier["id"], supplier.get("default_template_id"), group_id))
 
     from decimal import Decimal
+    import re as _re
+
+    def _is_section_subtotal(it_data: dict[str, Any], saved: list[dict[str, Any]]) -> bool:
+        # Exclude unambiguous section subtotals (blank batch/exp/mfg/prices + monetary total)
+        # that repeat the preceding row's serial/name or sum 2+ preceding rows.
+        identity_fields = ("batch_number", "expiry_date", "manufacturing_date", "manufacturer_name", "mrp", "ptr", "billing_rate")
+        if any(str(it_data.get(k) or "").strip() for k in identity_fields):
+            return False
+        tv = to_decimal(it_data.get("taxable_value"))
+        nv = to_decimal(it_data.get("net_amount"))
+        if tv is None and nv is None:
+            return False
+        if not saved:
+            return False
+        prev = saved[-1]
+        same_serial = it_data.get("row_number") is not None and it_data.get("row_number") == prev.get("row_number")
+        cur_name = _norm_compare(it_data.get("item_name"))
+        prev_name = _norm_compare(prev.get("item_name"))
+        same_name = bool(cur_name and cur_name == prev_name)
+        if same_serial or same_name:
+            return True
+        if tv is not None and len(saved) >= 2:
+            running = Decimal("0")
+            for prior in reversed(saved):
+                ptv = to_decimal(prior.get("taxable_value"))
+                if ptv is None:
+                    break
+                running += ptv
+                if running == tv:
+                    return True
+        return False
+
     taxable_total_dec = to_decimal(updates.get("taxable_total") or current_header.get("taxable_total"))
-    tv_list = [to_decimal(it.taxable_value) for it in parsed.items]
+    saved_items_data: list[dict[str, Any]] = []
+    filtered_items: list[tuple[int, Any, dict[str, Any]]] = []
+    for idx, item in enumerate(parsed.items, start=1):
+        item_data = item.model_dump()
+        if _is_section_subtotal(item_data, saved_items_data):
+            continue
+        # When a page has no product-code column, Gemini sometimes puts an 8-digit HSN into material_code.
+        mat_code = str(item_data.get("material_code") or "").strip()
+        hsn_code = str(item_data.get("hsn_code") or "").strip()
+        if mat_code and not hsn_code and _re.fullmatch(r"(?:21|29|30|33|34|38|39)\d{6}", mat_code):
+            item_data["hsn_code"] = mat_code
+            item_data["material_code"] = None
+        saved_items_data.append(item_data)
+        filtered_items.append((idx, item, item_data))
+
+    tv_list = [to_decimal(d.get("taxable_value")) for _, _, d in filtered_items]
     taxable_sum_matches = (
         taxable_total_dec is not None
         and bool(tv_list)
@@ -1319,12 +1388,26 @@ def _save_batch(conn: Any, job: dict[str, Any], parsed: MedicineBatchResponse, m
         and abs(sum((v for v in tv_list if v is not None), Decimal("0")) - taxable_total_dec) <= Decimal("0.05")
     )
 
-    for idx, item in enumerate(parsed.items, start=1):
+    for out_idx, (idx, item, item_data) in enumerate(filtered_items, start=1):
         if item.source_page not in page_to_photo_id and len(active_pairs) > 1:
             raise AIExtractionError("Missing or invalid row source page. Retry extraction.")
         src_page = item.source_page if item.source_page in page_to_photo_id else default_page
         src_photo_id = page_to_photo_id.get(src_page, active_pairs[0][1]["id"])
-        item_data = item.model_dump()
+        # Some invoices place "Net Rate" immediately between blank Discount and Taxable Amount columns.
+        # If Qty × Billing Rate already equals Taxable Value exactly (no discount), a discount_amount equal
+        # to the unit billing_rate is provably that misplaced Net Rate rather than a real discount.
+        d_qty = to_decimal(item_data.get("paid_quantity") or item_data.get("invoice_quantity"))
+        d_rate = to_decimal(item_data.get("billing_rate"))
+        d_tax = to_decimal(item_data.get("taxable_value"))
+        d_pct = to_decimal(item_data.get("discount_percent"))
+        d_amt = to_decimal(item_data.get("discount_amount"))
+        if (
+            d_qty and d_rate and d_tax and d_amt
+            and d_pct in (None, Decimal("0"))
+            and abs(d_qty * d_rate - d_tax) <= Decimal("0.05")
+            and abs(d_amt - d_rate) <= Decimal("0.01")
+        ):
+            item_data["discount_amount"] = None
         # Invoices like Zuventus print Taxable Value + CGST + SGST with no separate Net column.
         # Copy mathematically verified taxable_value into net_amount when Gemini omits it.
         if not (item_data.get("net_amount") or "").strip() and item_data.get("taxable_value"):
@@ -1345,7 +1428,7 @@ def _save_batch(conn: Any, job: dict[str, Any], parsed: MedicineBatchResponse, m
             "confidence_json", "row_warnings_json", "row_status", "is_duplicate_flag", "manually_edited", "updated_at",
         ]
         vals = [
-            item_id, group_id, batch_id, src_photo_id, src_page, item.row_number or idx, idx,
+            item_id, group_id, batch_id, src_photo_id, src_page, item.row_number or out_idx, out_idx,
             *(item_data.get(f) for f in ITEM_FIELDS),
             db.json_dumps(item.confidence), db.json_dumps(item.warnings), "review", 0, 0, now,
         ]

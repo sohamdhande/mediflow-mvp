@@ -289,12 +289,13 @@ def group_photos_by_identity(photos: list[dict[str, Any]]) -> list[dict[str, Any
         if photo.get("is_duplicate_of") in by_id:
             by_id[photo["is_duplicate_of"]]["photos"].append(photo)
 
-    # Sort pages inside each group by printed_page_number when available, else upload_order.
+    # Sort pages inside each group by printed_page_number, breaking ties by first_row_number then upload_order.
     for grp in groups:
         grp["photos"].sort(
             key=lambda p: (
                 0 if (p.get("identity") or {}).get("page_number") is not None else 1,
                 int((p.get("identity") or {}).get("page_number") or 9999),
+                int((p.get("identity") or {}).get("first_row_number") or 9999),
                 p.get("upload_order", 0),
             )
         )

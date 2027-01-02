@@ -61,7 +61,8 @@ net_amount, confidence, warnings.
 
 Strict extraction rules:
 1. Extract ONLY actual medicine rows visible in the supplied images. NEVER duplicate a row.
-2. NEVER treat repeated table headers, page subtotals, tax summaries, terms, or signature footers as medicine rows.
+2. NEVER treat repeated table headers, page subtotals, section/division subtotals, tax summaries, terms, or signature footers as medicine rows.
+   NEVER add, sum, or fold a section/division subtotal line (a blank-serial, blank-name, blank-batch line immediately below a row showing summed Qty, Amount, Taxable, Tax, or Total, often with 0.00 discount) into the preceding medicine row. Ignore section subtotals completely and transcribe ONLY that numbered row's own values.
 3. Combine multi-line descriptions belonging to the SAME medicine (e.g. Line 1: name/MRP, Line 2: HSN/GST, Line 3: manufacturer/expiry, Line 4: batch) into ONE single item object.
 4. Set source_page to the exact 1-based page number provided in the user prompt where that row begins.
 5. Keep material_code null unless an item/product code is explicitly printed. NEVER fabricate an internal code from HSN or name.
@@ -89,7 +90,8 @@ Strict extraction rules:
 18. For taxable_value, ALWAYS extract the AFTER-DISCOUNT, PRE-GST amount (the base amount that CGST/SGST/IGST % multiplies against), NOT the gross pre-discount amount.
     If the invoice prints both gross amount and discounted net amount before tax, put the discounted pre-tax amount in taxable_value (and net_amount if no separate post-tax line total is printed).
 19. NEVER shift columns across rows. Align each row horizontally with its own printed line so each medicine keeps its own batch, expiry, manufacturer, and net_amount.
-    NEVER assign a page subtotal or grand total to the last medicine row.
+    NEVER assign a page subtotal, section subtotal, or grand total to the last medicine row, and NEVER aggregate a following unlabeled subtotal row into a medicine row.
+    Check each row individually: paid_quantity × billing_rate (or net_rate) should match that row's printed taxable_value (or pre-discount gross amount), and taxable_value + taxes should match its printed net_amount.
 20. If an invoice prints only GST % on each medicine row and GST amounts in the footer, leave item cgst_amount, sgst_amount, and igst_amount null/omitted. NEVER enter "0" for an unprinted tax amount.
 21. In the footer, NEVER put Trade Discount into taxable_total, and NEVER put taxable_total into cgst_total/sgst_total.
     On multi-page bills (e.g. "Page 1 of 3") where no final payable total is printed on this page, set invoice_total to null.
@@ -108,6 +110,7 @@ Strict extraction rules:
     For a combined "Doc. No/Date" field, split only a complete trailing date from the document number.
     Preserve all internal slashes and partial numeric suffixes. Ignore "Party Doc. No/Date" and "Internal Document No.".
 26. A Discount column with monetary amounts only has NO discount_percent. Leave it null on every row.
+    Never put a Net Rate or unit rate column into discount_amount. When Sch Disc (in Rs) and Disc % are blank, leave discount_amount and discount_percent omitted.
     When the last monetary columns are Taxable Value followed by CGST and SGST, copy Taxable Value to net_amount.
     Do not calculate a tax-inclusive item total. Only use a tax-inclusive item total if printed separately.
     When Invoice Total is followed by Rounding Off and Net Amount, use final Net Amount as invoice_total.

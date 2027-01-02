@@ -24,7 +24,7 @@ services:
       - key: GEMINI_DENSE_ROW_THRESHOLD
         value: "10"
       - key: GEMINI_MAX_COMPLETION_TOKENS
-        value: "8192"
+        value: "24576"
       - key: AI_MAX_CONCURRENCY
         value: "2"
       - key: AUTH_COOKIE_SECURE

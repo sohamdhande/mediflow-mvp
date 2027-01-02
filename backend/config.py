@@ -85,7 +85,10 @@ def get_ai_settings() -> dict[str, object]:
         "timeout": float(os.getenv("AI_REQUEST_TIMEOUT_SECONDS", "60")),
         "max_retries": max(0, int(os.getenv("AI_MAX_RETRIES", "2"))),
         "temperature": float(os.getenv("AI_TEMPERATURE", "0.1")),
-        "max_completion_tokens": int(os.getenv(token_setting.get(provider, "AI_MAX_COMPLETION_TOKENS"), "8192")),
+        "max_completion_tokens": int(os.getenv(
+            token_setting.get(provider, "AI_MAX_COMPLETION_TOKENS"),
+            "24576" if provider == "gemini" else "8192",
+        )),
         "single_pass": os.getenv("AI_SINGLE_PASS", str(single_pass)).lower() in ("1", "true", "yes"),
         "escalation_model": (
             os.getenv("GEMINI_ESCALATION_MODEL", "gemini-pro-latest").strip()

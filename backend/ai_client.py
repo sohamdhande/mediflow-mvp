@@ -125,7 +125,7 @@ def _extract_otpm_limit(exc: Exception) -> int | None:
     return None
 
 
-def _generation_options(cfg: dict[str, Any], max_tokens: int) -> dict[str, Any]:
+def _generation_options(cfg: dict[str, Any], max_tokens: int, *, effort_override: str | None = None) -> dict[str, Any]:
     if cfg.get("provider") == "nvidia":
         return {"max_tokens": max_tokens, "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
     if cfg.get("provider") == "zai":
@@ -135,7 +135,7 @@ def _generation_options(cfg: dict[str, Any], max_tokens: int) -> dict[str, Any]:
         opts: dict[str, Any] = {"response_format": {"type": "json_object"}, "max_tokens": max_tokens}
         # Default to "medium" thinking on Flash for accuracy; override via GEMINI_REASONING_EFFORT ("none"|"low"|"medium"|"high"|"default").
         if "flash" in str(cfg.get("model", "")).lower():
-            effort = os.getenv("GEMINI_REASONING_EFFORT", "medium").strip().lower()
+            effort = (effort_override if effort_override is not None else os.getenv("GEMINI_REASONING_EFFORT", "medium")).strip().lower()
             if effort and effort != "default":
                 opts["reasoning_effort"] = effort
         return opts
@@ -163,9 +163,11 @@ def call_json_completion(
     last_exc: Exception | None = None
     last_raw: str | None = None
     attempt = 0
+    effort_override: str | None = None
 
     while True:
         try:
+            gen_opts = _generation_options(cfg, max_tokens, effort_override=effort_override)
             response = client.chat.completions.create(
                 model=model,
                 messages=[
@@ -173,12 +175,16 @@ def call_json_completion(
                     {"role": "user", "content": user_content},
                 ],
                 temperature=temperature,
-                **_generation_options(cfg, max_tokens),
+                **gen_opts,
                 stream=False,
             )
             choice = response.choices[0] if response.choices else None
             content = choice.message.content if choice and choice.message else None
             if getattr(choice, "finish_reason", None) == "length":
+                # On Gemini Flash with thinking enabled, retry once without thinking before failing.
+                if cfg.get("provider") == "gemini" and gen_opts.get("reasoning_effort") not in (None, "none"):
+                    effort_override = "none"
+                    continue
                 setting = {"zai": "ZAI_MAX_COMPLETION_TOKENS", "nvidia": "NVIDIA_MAX_COMPLETION_TOKENS", "gemini": "GEMINI_MAX_COMPLETION_TOKENS"}.get(
                     cfg.get("provider"), "AI_MAX_COMPLETION_TOKENS"
                 )

@@ -18,9 +18,9 @@ COLUMN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("item_name_raw", re.compile(r"(desc|description|product|particular|item\s*name|medicine)", re.IGNORECASE)),
     ("hsn_code_raw", re.compile(r"^hsn", re.IGNORECASE)),
     ("packing_raw", re.compile(r"^pack", re.IGNORECASE)),
-    ("manufacturer_raw", re.compile(r"^(mfg\.?\s*name|mfr|mfgr|manufacturer|company)$", re.IGNORECASE)),
+    ("manufacturer_raw", re.compile(r"^(mfg\.?\s*(?:name|co\.?)|mfr|mfgr|manufacturer|company)$", re.IGNORECASE)),
     ("batch_number_raw", re.compile(r"^batch", re.IGNORECASE)),
-    ("manufacturing_date_raw", re.compile(r"^(mfg\.?\s*date|mfd)$", re.IGNORECASE)),
+    ("manufacturing_date_raw", re.compile(r"^(mfg\.?\s*(?:date|dt\.?)|mfd)$", re.IGNORECASE)),
     ("expiry_date_raw", re.compile(r"^exp", re.IGNORECASE)),
     ("old_mrp", re.compile(r"^mrp\s*old$", re.IGNORECASE)),
     ("ptr_raw", re.compile(r"^(?:price\s*)?t\.?p\.?$", re.IGNORECASE)),
@@ -61,17 +61,92 @@ def _match_column_key(word_text: str) -> str | None:
     return None
 
 
+def _effective_words(line: OcrLine) -> list[OcrWord]:
+    """Return word bboxes; synthesize proportional token bboxes when an OCR engine emits line boxes only."""
+    if line.words:
+        return line.words
+    tokens = line.text.split()
+    if not tokens:
+        return []
+    x0, y0, x1, y1 = line.bbox
+    total_chars = sum(len(t) for t in tokens) + max(0, len(tokens) - 1)
+    if total_chars <= 0:
+        return []
+    span = max(1, x1 - x0)
+    words: list[OcrWord] = []
+    pos = 0
+    for tok in tokens:
+        wx0 = x0 + round(span * pos / total_chars)
+        pos += len(tok)
+        wx1 = x0 + round(span * pos / total_chars)
+        pos += 1
+        words.append(OcrWord(text=tok, bbox=[wx0, y0, max(wx0 + 1, wx1), y1], orig_bbox=[wx0, y0, max(wx0 + 1, wx1), y1], confidence=line.confidence))
+    return words
+
+
 def detect_column_bands(header_lines: list[OcrLine]) -> list[tuple[int, int, str]]:
-    """Build horizontal column bands (x_start, x_end, field_key) from detected header words."""
+    """Build horizontal column bands (x_start, x_end, field_key) from detected header words (including stacked 2-line headers)."""
+    all_words: list[OcrWord] = []
+    for ln in header_lines:
+        all_words.extend(_effective_words(ln))
+
+    def stacked_below(w: OcrWord) -> str:
+        cx = (w.bbox[0] + w.bbox[2]) / 2
+        h = max(w.bbox[3] - w.bbox[1], 1)
+        below = [
+            o for o in all_words
+            if o is not w and 0 < o.bbox[1] - w.bbox[1] <= h * 2.0
+            and abs(((o.bbox[0] + o.bbox[2]) / 2) - cx) <= max(h * 1.4, 24)
+        ]
+        return min(below, key=lambda o: o.bbox[1] - w.bbox[1]).text.strip() if below else ""
+
     anchors: list[tuple[int, str]] = []
     for ln in header_lines:
-        for index, w in enumerate(ln.words):
-            following = ln.words[index + 1].text if index + 1 < len(ln.words) else ""
-            key = _match_column_key(w.text)
-            if w.text.lower() == "mrp" and following.lower() == "old":
+        words = _effective_words(ln)
+        for index, w in enumerate(words):
+            following = words[index + 1].text if index + 1 < len(words) else ""
+            below = stacked_below(w)
+            wt = w.text.strip(" :|").lower()
+            ft = following.strip(" :|").lower()
+            bt = below.strip(" :|").lower()
+            key = None
+            if wt.startswith("mfg") and (bt.startswith("co") or ft.startswith("co")):
+                key = "manufacturer_raw"
+            elif wt.startswith("mfg") and (bt.startswith(("dt", "date")) or ft.startswith(("dt", "date"))):
+                key = "manufacturing_date_raw"
+            elif wt.startswith("exp") and (bt.startswith(("dt", "date")) or ft.startswith(("dt", "date"))):
+                key = "expiry_date_raw"
+            elif wt == "sale" and (bt == "rate" or ft == "rate"):
+                key = "billing_rate_raw"
+            elif wt == "net" and (bt == "rate" or ft == "rate"):
+                key = "net_rate"
+            elif wt == "taxable" and (bt == "amount" or ft == "amount"):
+                key = "taxable_value_raw"
+            elif wt == "cgst":
+                key = "cgst_rate_raw" if (bt == "%" or ft == "%") else "cgst_amount_raw" if (bt == "amount" or ft == "amount") else None
+            elif wt == "sgst":
+                key = "sgst_rate_raw" if (bt == "%" or ft == "%") else "sgst_amount_raw" if (bt == "amount" or ft == "amount") else None
+            elif wt == "sr" and (bt.startswith("no") or ft.startswith("no")):
+                key = "row_number"
+            elif wt == "hsn":
+                key = "hsn_code_raw"
+            elif wt == "product" and ft == "name":
+                key = "item_name_raw"
+            elif wt == "mrp" and ft == "old":
                 key = "old_mrp"
-            if w.text.lower() == "disc" and following == "%":
+            elif wt == "disc" and (ft == "%" or bt == "%"):
                 key = "discount_percent_raw"
+            elif wt in ("amount", "co.", "co", "dt.", "dt", "rate", "name", "no.", "no", "%", "(pack)", "code", "of"):
+                # Skip second-line sub-headers unless standalone "Amount" (not under Taxable/CGST/SGST).
+                if wt == "amount" and not any(
+                    o is not w and 0 < w.bbox[1] - o.bbox[1] <= max(w.bbox[3] - w.bbox[1], 1) * 2.0
+                    and abs(((o.bbox[0] + o.bbox[2]) / 2) - ((w.bbox[0] + w.bbox[2]) / 2)) <= 32
+                    and o.text.strip().lower() in ("taxable", "cgst", "sgst", "igst")
+                    for o in all_words
+                ):
+                    key = "gross_value"
+            else:
+                key = _match_column_key(w.text)
             if key:
                 center_x = (w.bbox[0] + w.bbox[2]) // 2
                 anchors.append((center_x, key))
@@ -107,10 +182,10 @@ def _assign_word_to_band(word: OcrWord, bands: list[tuple[int, int, str]]) -> st
 
 def _is_new_row_start(line: OcrLine, bands: list[tuple[int, int, str]], table_left: int = 0) -> int | None:
     """Detect whether an OCR line starts a new medicine record (explicit serial number at table left)."""
-    if not line.words:
-        match = re.match(r"^(\d{1,3})\.?\s+\S+", line.text.strip())
-        return int(match[1]) if match and line.bbox[0] < max(160, table_left + 120) else None
-    first = line.words[0]
+    words = _effective_words(line)
+    if not words:
+        return None
+    first = words[0]
     m = SERIAL_START_RE.match(first.text.strip())
     if not m:
         return None
@@ -149,17 +224,22 @@ def _merge_block_into_row(
     if bands:
         buckets: dict[str, list[str]] = {}
         for ln in lines:
-            for w in ln.words:
+            for w in _effective_words(ln):
                 key = _assign_word_to_band(w, bands)
-                if not key or key in ("row_number", "old_mrp", "gross_value"):
+                if not key or key in ("row_number", "old_mrp", "gross_value", "net_rate"):
                     continue
                 if key == "item_name_raw" and SERIAL_START_RE.match(w.text.strip()):
                     continue
+                if key == "hsn_code_raw" and not re.fullmatch(r"\d{4,8}", w.text.strip()):
+                    # Skip the row serial number or shift a left-aligned product word back into item_name_raw.
+                    if SERIAL_START_RE.match(w.text.strip()):
+                        continue
+                    key = "item_name_raw"
                 buckets.setdefault(key, []).append(w.text)
         for key, tokens in buckets.items():
             joined = " ".join(tokens).strip()
             if joined:
-                if key == "expiry_date_raw" and len(tokens) > 1 and EXP_DATE_RE.fullmatch(tokens[0]):
+                if key in ("expiry_date_raw", "manufacturing_date_raw") and len(tokens) > 1 and EXP_DATE_RE.fullmatch(tokens[0]):
                     joined = tokens[0]
                 setattr(row, key, joined)
         # Never invent internal product code from HSN.
@@ -276,16 +356,90 @@ def extract_table_rows_from_ocr(
     if not body_region or not body_region.lines:
         return []
 
-    bands = detect_column_bands(header_region.lines) if header_region else []
+    # On paddleocr-js, layout_detector merges cells horizontally to spot the header band;
+    # switch back to raw unmerged cell boxes inside those y-spans so column x-centers stay exact.
+    if ocr_result.engine == "paddleocr-js" and header_region:
+        hy0, hy1 = header_region.bbox[1] - 4, header_region.bbox[3] + 4
+        by0, by1 = body_region.bbox[1] - 4, body_region.bbox[3] + 4
+        raw_hdr_lines = [
+            ln for ln in ocr_result.lines
+            if hy0 <= (ln.bbox[1] + ln.bbox[3]) / 2 <= hy1
+            and not re.search(r"@|\b(?:email|e\.?\s*way|vehicle|p\.?\s*slip|no\.?\s*&\s*date)\b|^\d{5}\s*\[", ln.text, re.I)
+            and not re.fullmatch(r"[A-Z]{2,}\s*-\s*[A-Z]", ln.text.strip())
+        ]
+        hdr_ids = {id(ln) for ln in raw_hdr_lines}
+        hdr_max_cy = max(((ln.bbox[1] + ln.bbox[3]) / 2 for ln in raw_hdr_lines), default=by0)
+        raw_body_lines = [
+            ln for ln in ocr_result.lines
+            if id(ln) not in hdr_ids
+            and max(by0, hdr_max_cy + 8) <= (ln.bbox[1] + ln.bbox[3]) / 2 <= by1
+            and ln.text.strip()
+            and not NON_ITEM_LINE_RE.search(ln.text.strip())
+        ]
+        header_lines_for_bands = raw_hdr_lines or header_region.lines
+        ordered_lines = raw_body_lines
+    else:
+        header_lines_for_bands = header_region.lines if header_region else []
+        ordered_lines = [
+            ln for ln in body_region.lines
+            if ln.text.strip() and not NON_ITEM_LINE_RE.search(ln.text.strip())
+        ]
+
+    bands = detect_column_bands(header_lines_for_bands) if header_lines_for_bands else []
     table_left = header_region.bbox[0] if header_region else body_region.bbox[0]
+
+    # When the header shows left-to-right page tilt (e.g. 'Sr.' at y=423 vs 'Total' at y=457),
+    # de-skew each OCR line's vertical center linearly before clustering into serial-anchored rows.
+    slope = 0.0
+    if header_lines_for_bands:
+        left_hdrs = [l for l in header_lines_for_bands if re.match(r"^(sr\.?|s\.?no\.?|no\.?)$", l.text.strip(), re.I)]
+        right_hdrs = [l for l in header_lines_for_bands if re.match(r"^(total|net\s*value|net\s*amount|amount)$", l.text.strip(), re.I)]
+        if left_hdrs and right_hdrs:
+            lx = sum((l.bbox[0] + l.bbox[2]) / 2 for l in left_hdrs) / len(left_hdrs)
+            ly = sum((l.bbox[1] + l.bbox[3]) / 2 for l in left_hdrs) / len(left_hdrs)
+            rh = max(right_hdrs, key=lambda l: l.bbox[2])
+            rx = (rh.bbox[0] + rh.bbox[2]) / 2
+            ry = (rh.bbox[1] + rh.bbox[3]) / 2
+            dx = rx - lx
+            if dx > 300:
+                slope = max(-0.08, min(0.08, (ry - ly) / dx))
+
+    def deskew_y(ln: OcrLine) -> float:
+        cx = (ln.bbox[0] + ln.bbox[2]) / 2
+        cy = (ln.bbox[1] + ln.bbox[3]) / 2
+        return cy - slope * (cx - table_left)
+
+    # Header-slope row clustering when serials sit cleanly in the leftmost band.
+    if bands and abs(slope) > 0.005:
+        serial_anchors = sorted(
+            [(s, deskew_y(ln), ln) for ln in ordered_lines if (s := _is_new_row_start(ln, bands, table_left=table_left)) is not None],
+            key=lambda item: item[1],
+        )
+        if len(serial_anchors) >= 2:
+            # Assign each OCR line to at most ONE nearest serial anchor (never duplicating a cell into two rows)
+            # and keep distant subtotal rows outside the half-pitch tolerance.
+            assigned: dict[int, list[OcrLine]] = {i: [] for i in range(len(serial_anchors))}
+            typical_pitch = sorted(
+                serial_anchors[i + 1][1] - serial_anchors[i][1] for i in range(len(serial_anchors) - 1)
+            )[0]
+            max_dist = min(14.0, max(10.0, typical_pitch * 0.58))
+            for ln in ordered_lines:
+                ay_ln = deskew_y(ln)
+                best_i = min(range(len(serial_anchors)), key=lambda i: abs(ay_ln - serial_anchors[i][1]))
+                if abs(ay_ln - serial_anchors[best_i][1]) <= max_dist:
+                    assigned[best_i].append(ln)
+            return [
+                _merge_block_into_row(
+                    assigned[i], bands, page_number=ocr_result.page_number, photo_id=photo_id, row_number=serial_anchors[i][0],
+                )
+                for i in range(len(serial_anchors))
+            ]
+
     blocks: list[tuple[int | None, list[OcrLine]]] = []
     current_serial: int | None = None
     current_block: list[OcrLine] = []
 
-    for ln in body_region.lines:
-        txt = ln.text.strip()
-        if not txt or NON_ITEM_LINE_RE.search(txt):
-            continue
+    for ln in ordered_lines:
         serial = _is_new_row_start(ln, bands, table_left=table_left)
         if serial is not None:
             if current_block:
@@ -296,7 +450,9 @@ def extract_table_rows_from_ocr(
             # Multi-line continuation of the active product row.
             current_block.append(ln)
         else:
-            # Leading line before first serial (keep flagged instead of silently dropping).
+            # Skip wrapped header continuation lines before the first serial (e.g. "Rate (in Rs) % %").
+            if re.fullmatch(r"(?:rate|\(in\s*rs\)|%|rs|amt|amount|qty|disc|taxable|value|cgst|sgst|igst|total|no\.?|\s)+", ln.text.strip(), re.I):
+                continue
             current_serial = None
             current_block = [ln]
 
@@ -353,4 +509,79 @@ def reconcile_trade_prices(items, result: OcrPageResult) -> bool:
         if ptr == rate * qty:
             item.ptr = row.billing_rate_raw
             changed = True
+    return changed
+
+
+def reconcile_subtotal_folded_rows(items, result: OcrPageResult) -> bool:
+    """Repair Vision rows that folded an unlabeled section subtotal when a unique OCR row satisfies exact math."""
+    from decimal import Decimal
+    from backend.validation import to_decimal
+
+    if not items:
+        return False
+    ocr_rows = extract_table_rows_from_ocr(result, photo_id=None)
+    if not ocr_rows:
+        return False
+    by_batch: dict[str, list[StructuredMedicineRow]] = {}
+    for orow in ocr_rows:
+        if orow.batch_number_raw:
+            by_batch.setdefault(orow.batch_number_raw.strip(), []).append(orow)
+
+    changed = False
+    for item in items:
+        batch = (item.batch_number or "").strip()
+        matches = by_batch.get(batch) or []
+        if len(matches) != 1:
+            continue
+        orow = matches[0]
+        if item.row_number is not None and orow.row_number is not None and item.row_number != orow.row_number:
+            continue
+        oq = to_decimal(orow.invoice_quantity_raw)
+        or_ = to_decimal(orow.billing_rate_raw)
+        ot = to_decimal(orow.taxable_value_raw)
+        if not oq or oq <= 0 or not or_ or or_ <= 0 or not ot or ot <= 0:
+            continue
+        if abs(oq * or_ - ot) > Decimal("0.05"):
+            continue
+        on = to_decimal(orow.net_amount_raw)
+        if on is not None:
+            oc = to_decimal(orow.cgst_amount_raw) or Decimal("0")
+            os_ = to_decimal(orow.sgst_amount_raw) or Decimal("0")
+            oi = to_decimal(orow.igst_amount_raw) or Decimal("0")
+            if abs(ot + oc + os_ + oi - on) > Decimal("0.05"):
+                continue
+
+        vq = to_decimal(item.paid_quantity or item.invoice_quantity)
+        vr = to_decimal(item.billing_rate)
+        vt = to_decimal(item.taxable_value)
+        if vq is None or vr is None or vt is None or oq == vq or abs(or_ - vr) > Decimal("0.01"):
+            continue
+        if abs(vq * vr - vt) <= Decimal("0.10"):
+            continue
+        zero_or_none = (None, Decimal("0"))
+        if to_decimal(item.discount_percent) not in zero_or_none:
+            continue
+        if to_decimal(orow.discount_percent_raw) not in zero_or_none or to_decimal(orow.discount_amount_raw) not in zero_or_none:
+            continue
+        v_disc_amt = to_decimal(item.discount_amount)
+        if v_disc_amt not in zero_or_none and abs(v_disc_amt - vr) > Decimal("0.01"):
+            continue
+
+        item.invoice_quantity = orow.invoice_quantity_raw
+        item.paid_quantity = orow.invoice_quantity_raw
+        item.taxable_value = orow.taxable_value_raw
+        if v_disc_amt is not None and abs(v_disc_amt - vr) <= Decimal("0.01"):
+            item.discount_amount = None
+        if orow.cgst_amount_raw:
+            item.cgst_amount = orow.cgst_amount_raw
+        if orow.sgst_amount_raw:
+            item.sgst_amount = orow.sgst_amount_raw
+        if orow.igst_amount_raw:
+            item.igst_amount = orow.igst_amount_raw
+        if orow.net_amount_raw:
+            item.net_amount = orow.net_amount_raw
+        item.warnings = list(item.warnings or []) + [
+            "Amounts repaired from OCR row (matched Qty × Rate = Taxable) after Vision aggregated a subtotal."
+        ]
+        changed = True
     return changed

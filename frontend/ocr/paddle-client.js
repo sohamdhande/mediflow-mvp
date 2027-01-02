@@ -12,6 +12,7 @@ import { normalizePaddleResult } from './paddle-engine.js';
 
 const MAX_INFERENCE_DIM = 1920; // Memory-conscious mobile cap while preserving small text
 const INIT_TIMEOUT_MS = 45000;
+const PREDICT_TIMEOUT_MS = 90000; // Single-threaded mobile WASM can exceed 45s on dense full-page bills
 
 let worker = null;
 let workerReady = false;
@@ -254,7 +255,8 @@ export async function runLocalOcrOnQueue(files, { onPageProgress, signal, photos
             textDetMaxSideLimit: 1920,
           },
         },
-        [prepared.bitmap]
+        [prepared.bitmap],
+        { timeoutMs: PREDICT_TIMEOUT_MS }
       );
 
       if (!rawResult?.items?.some(i => i.text?.trim())) continue;

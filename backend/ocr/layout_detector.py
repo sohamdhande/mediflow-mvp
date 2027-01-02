@@ -55,6 +55,8 @@ def _find_table_header_span(lines: list[OcrLine]) -> tuple[int, int] | None:
     """
     n = len(lines)
     for i in range(n):
+        if re.search(r"@|\b(?:email|e-?mail|e\.?\s*way\s*bill|vehicle\s*no|p\.?\s*slip)\b", lines[i].text, re.I):
+            continue
         single_hits = _keyword_hits(lines[i].text)
         # Skip obvious shipping/address lines that happen to mention 'material'/'date'
         if len(single_hits) >= 3 and ("description" in single_hits or "batch" in single_hits or "hsn" in single_hits or "mrp" in single_hits or "qty" in single_hits):

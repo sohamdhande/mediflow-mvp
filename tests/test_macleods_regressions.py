@@ -698,3 +698,222 @@ def test_save_batch_backfills_blank_net_amount_from_verified_taxable_value(tmp_p
     grp = db.get_group_detail("grp_z")
     assert grp["items"][0]["net_amount"] == "1206.09"
 
+
+def test_gemini_truncation_with_thinking_retries_once_without_thinking(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from backend.ai_client import call_json_completion
+    from backend.schemas import MedicineBatchResponse
+
+    monkeypatch.setenv("GEMINI_REASONING_EFFORT", "medium")
+    efforts = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            efforts.append(kwargs.get("reasoning_effort"))
+            if len(efforts) == 1:
+                return SimpleNamespace(choices=[SimpleNamespace(finish_reason="length", message=SimpleNamespace(content="{\"header\":"))], usage=None)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=json.dumps({"header": {}, "items": [], "warnings": []})))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+    cfg = {"provider": "gemini", "model": "gemini-2.5-flash", "temperature": 0.1, "max_completion_tokens": 24576, "max_retries": 0}
+    parsed, _ = call_json_completion(fake_client, cfg, system_prompt="s", user_content="u", schema_cls=MedicineBatchResponse)
+    assert efforts == ["medium", "none"]
+    assert parsed.items == []
+
+
+def test_hbc_page_marker_and_header_label_separation():
+    from backend.ocr.base import OcrLine, OcrPageResult
+    from backend.ocr.field_extractor import extract_labeled_fields, extract_page_marker
+
+    ocr = OcrPageResult(
+        engine="paddleocr-js", page_number=1, width=1600, height=1200,
+        orig_width=1600, orig_height=1200, full_text="",
+        lines=[
+            OcrLine(text="GST No.", bbox=[965, 110, 1020, 134], orig_bbox=[965, 110, 1020, 134], confidence=0.99),
+            OcrLine(text=": 27AACCH1407M1ZN", bbox=[1011, 112, 1177, 139], orig_bbox=[1011, 112, 1177, 139], confidence=0.99),
+            OcrLine(text="Bill To :", bbox=[43, 245, 98, 270], orig_bbox=[43, 245, 98, 270], confidence=0.99),
+            OcrLine(text="Bill No.:", bbox=[981, 272, 1079, 301], orig_bbox=[981, 272, 1079, 301], confidence=0.99),
+            OcrLine(text="004/26/S/7300", bbox=[1193, 275, 1376, 306], orig_bbox=[1193, 275, 1376, 306], confidence=0.99),
+            OcrLine(text="GST NO. : 27AANFS0213N1ZZ", bbox=[395, 292, 566, 315], orig_bbox=[395, 292, 566, 315], confidence=0.99),
+            OcrLine(text="DATE", bbox=[977, 301, 1021, 324], orig_bbox=[977, 301, 1021, 324], confidence=0.99),
+            OcrLine(text="29-12-2026", bbox=[1061, 303, 1153, 326], orig_bbox=[1061, 303, 1153, 326], confidence=0.99),
+            OcrLine(text="Round Off", bbox=[780, 973, 852, 1001], orig_bbox=[780, 973, 852, 1001], confidence=0.99),
+            OcrLine(text="-0.10", bbox=[986, 971, 1028, 996], orig_bbox=[986, 971, 1028, 996], confidence=0.99),
+            OcrLine(text="Invoice Total", bbox=[781, 996, 878, 1024], orig_bbox=[781, 996, 878, 1024], confidence=0.99),
+            OcrLine(text="111855.00", bbox=[915, 994, 1022, 1021], orig_bbox=[915, 994, 1022, 1021], confidence=0.99),
+            OcrLine(text="Page:2 of 2", bbox=[1166, 1051, 1255, 1074], orig_bbox=[1166, 1051, 1255, 1074], confidence=0.99),
+        ],
+    )
+    assert extract_page_marker(ocr) == (2, 2)
+    fields = extract_labeled_fields(ocr)
+    assert fields["supplier_gstin"]["value"] == "27AACCH1407M1ZN"
+    assert fields["buyer_gstin"]["value"] == "27AANFS0213N1ZZ"
+    assert fields["invoice_number"]["value"] == "004/26/S/7300"
+    assert fields["invoice_date"]["value"] == "29-12-2026"
+    assert fields["round_off"]["value"] == "-0.10"
+
+
+def test_hbc_reversed_upload_drops_section_subtotal_and_moves_hsn_out_of_material_code(tmp_path: Path, monkeypatch):
+    from backend import pipeline
+    from backend.grouping import group_photos_by_identity
+    from backend.schemas import MedicineBatchResponse
+
+    # Reversed upload where AI reported page_number=1 on both pages — tie-break by first_row_number puts 1..13 before 14..17.
+    photos = [
+        {"id": "p2", "upload_order": 1, "doc_type": "invoice_header", "identity": {"supplier_gstin": "27AACCH1407M1ZN", "invoice_number": "004/26/S/7300", "invoice_date": "29-12-2026", "page_number": 1, "total_pages": 2, "first_row_number": 14}},
+        {"id": "p1", "upload_order": 2, "doc_type": "invoice_header", "identity": {"supplier_gstin": "27AACCH1407M1ZN", "invoice_number": "004/26/S/7300", "invoice_date": "29-12-2026", "page_number": 1, "total_pages": 2, "first_row_number": 1}},
+    ]
+    groups = group_photos_by_identity(photos)
+    assert len(groups) == 1
+    assert [p["id"] for p in groups[0]["photos"]] == ["p1", "p2"]
+
+    db_path = tmp_path / "hbc_sub.db"
+    monkeypatch.setenv("MEDIFLOW_DB_PATH", str(db_path))
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    config.ensure_data_dirs()
+    db.init_db()
+    now = db.utc_now()
+    with db.get_conn(write=True) as conn:
+        conn.execute("INSERT INTO scan_sessions (id, created_by, status, created_at, updated_at) VALUES ('ses_h', 'op', 'processing', ?, ?)", (now, now))
+        conn.execute("INSERT INTO uploaded_photos (id, session_id, original_filename, content_type, file_size, sha256, width, height, original_path, enhanced_path, upload_order, doc_type, created_at) VALUES ('pht_h', 'ses_h', 'h.jpg', 'image/jpeg', 10, 'abc', 100, 100, '/tmp/h.jpg', '/tmp/h.jpg', 1, 'invoice_header', ?)", (now,))
+        conn.execute("INSERT INTO invoice_groups (id, session_id, label, status, is_non_invoice, created_at, updated_at) VALUES ('grp_h', 'ses_h', 'HBC', 'processing', 0, ?, ?)", (now, now))
+        conn.execute("INSERT INTO invoice_headers (group_id, supplier_name, invoice_number, updated_at) VALUES ('grp_h', 'HBC', '004/26/S/7300', ?)", (now,))
+        conn.execute("INSERT INTO extraction_batches (id, group_id, batch_index, photo_ids_json, page_numbers_json, status) VALUES ('bat_h', 'grp_h', 0, '[\"pht_h\"]', '[2]', 'running')")
+        parsed = MedicineBatchResponse.model_validate({
+            "header": {"taxable_total": "20083.00", "cgst_total": "502.08", "sgst_total": "502.08", "invoice_total": "21087.16"},
+            "items": [
+                {"source_page": 2, "row_number": 14, "material_code": "30049099", "item_name": "VOLICURE TRIO 3/.03", "pack": "15 TAB", "manufacturer_name": "HBC HEA", "batch_number": "HT26590", "manufacturing_date": "09-26", "expiry_date": "08-28", "paid_quantity": "100", "mrp": "292.87", "ptr": "223.14", "billing_rate": "200.83", "taxable_value": "20083.00", "cgst_amount": "502.08", "sgst_amount": "502.08", "net_amount": "21087.16"},
+                {"source_page": 2, "row_number": 14, "item_name": "VOLICURE TRIO 3/.03", "pack": "15 TAB", "paid_quantity": "290", "taxable_value": "39585.40", "cgst_amount": "989.65", "sgst_amount": "989.65", "net_amount": "41564.70"},
+            ],
+        })
+        pipeline._save_batch(
+            conn,
+            {"id": "bat_h", "group_id": "grp_h", "pages": [(2, {"id": "pht_h", "identity_json": "{}"})]},
+            parsed,
+            {"provider": "gemini", "model": "test", "prompt_tokens": 0, "completion_tokens": 0, "raw_json": {}},
+        )
+    grp = db.get_group_detail("grp_h")
+    assert len(grp["items"]) == 1
+    assert grp["items"][0]["material_code"] is None
+    assert grp["items"][0]["hsn_code"] == "30049099"
+    assert grp["items"][0]["paid_quantity"] == "100"
+
+
+def test_hsn_ocr_conflict_flagged_and_mfg_date_header_ignored(tmp_path: Path, monkeypatch):
+    from backend import pipeline
+    from backend.ocr.base import OcrLine, OcrPageResult, StructuredMedicineRow
+    from backend.ocr.field_extractor import extract_labeled_fields
+
+    ocr = OcrPageResult(
+        engine="paddleocr-js", page_number=1, width=1000, height=1000,
+        orig_width=1000, orig_height=1000, full_text="",
+        lines=[
+            OcrLine(text="MFG DATE", bbox=[100, 100, 180, 120], orig_bbox=[100, 100, 180, 120], confidence=0.99),
+            OcrLine(text="01-01-2026", bbox=[200, 100, 290, 120], orig_bbox=[200, 100, 290, 120], confidence=0.99),
+        ],
+    )
+    assert "invoice_date" not in extract_labeled_fields(ocr)
+
+    db_path = tmp_path / "hsn_cmp.db"
+    monkeypatch.setenv("MEDIFLOW_DB_PATH", str(db_path))
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    config.ensure_data_dirs()
+    db.init_db()
+    now = db.utc_now()
+    with db.get_conn(write=True) as conn:
+        conn.execute("INSERT INTO scan_sessions (id, created_by, status, created_at, updated_at) VALUES ('ses_x', 'op', 'review', ?, ?)", (now, now))
+        conn.execute("INSERT INTO uploaded_photos (id, session_id, original_filename, content_type, file_size, sha256, width, height, original_path, enhanced_path, upload_order, doc_type, created_at) VALUES ('pht_x', 'ses_x', 'x.jpg', 'image/jpeg', 10, 'abc', 1000, 1000, '/tmp/missing.jpg', '/tmp/missing.jpg', 1, 'invoice_header', ?)", (now,))
+        conn.execute("INSERT INTO invoice_groups (id, session_id, label, status, is_non_invoice, created_at, updated_at) VALUES ('grp_x', 'ses_x', 'X', 'review', 0, ?, ?)", (now, now))
+        conn.execute("INSERT INTO invoice_headers (group_id, supplier_name, invoice_number, updated_at) VALUES ('grp_x', 'X', '004/26/S/7300', ?)", (now,))
+        conn.execute("INSERT INTO invoice_pages (id, group_id, photo_id, page_order, printed_page_number, printed_total_pages, role) VALUES ('ipg_x', 'grp_x', 'pht_x', 1, 1, 1, 'invoice_page')")
+        conn.execute("INSERT INTO medicine_items (id, group_id, source_photo_id, source_page, row_number, item_order, item_name, hsn_code, batch_number, paid_quantity, net_amount, row_status, updated_at) VALUES ('itm_x', 'grp_x', 'pht_x', 1, 16, 1, 'ELIPTIN - M - 15TAB', '30049099', 'HT26458', '10', '1949.02', 'verified', ?)", (now,))
+        conn.execute("INSERT INTO ocr_cache (photo_id, engine, result_json, created_at) VALUES ('pht_x', 'paddleocr-js', ?, ?)", (db.json_dumps(ocr.to_dict()), now))
+
+    monkeypatch.setattr("backend.ocr.extract_table_rows_from_ocr", lambda *_a, **_kw: [
+        StructuredMedicineRow(source_page=1, row_number=16, item_name_raw="ELIPTIN - M - 15TAB", hsn_code_raw="30043990", batch_number_raw="HT26458", ocr_confidence=0.98)
+    ])
+    summary = pipeline.run_ocr_stage_for_group("grp_x")
+    assert summary["row_conflicts"] == 1
+    grp = db.get_group_detail("grp_x")
+    assert any(i["code"] == "OCR_ROW_CONFLICT" and i["field"] == "hsn_code" and "30043990" in i["message"] for i in grp["issues"])
+
+
+def test_reconcile_subtotal_folded_rows_repairs_broken_math_only(monkeypatch):
+    from backend.ocr.base import OcrPageResult, StructuredMedicineRow
+    from backend.ocr.table_extractor import reconcile_subtotal_folded_rows
+    from backend.schemas import ExtractedMedicineRow
+
+    folded = ExtractedMedicineRow(
+        source_page=2, row_number=14, item_name="VOLICURE TRIO 3/.03", batch_number="HT26590",
+        invoice_quantity="390", paid_quantity="390", billing_rate="200.83",
+        discount_amount="200.83", taxable_value="59668.40",
+        cgst_amount="1491.73", sgst_amount="1491.73", net_amount="62651.86",
+    )
+    valid_disc = ExtractedMedicineRow(
+        source_page=1, row_number=1, item_name="ACCUZON PLUS 1.5 GM", batch_number="CSDP26115",
+        invoice_quantity="60", paid_quantity="60", billing_rate="171.09",
+        discount_percent="80", discount_amount="8212.32", taxable_value="2053.08", net_amount="2053.08",
+    )
+    monkeypatch.setattr("backend.ocr.table_extractor.extract_table_rows_from_ocr", lambda *_a, **_kw: [
+        StructuredMedicineRow(
+            source_page=2, row_number=14, batch_number_raw="HT26590",
+            invoice_quantity_raw="100", billing_rate_raw="200.83",
+            taxable_value_raw="20083.00", cgst_amount_raw="502.08", sgst_amount_raw="502.08", net_amount_raw="21087.16",
+        ),
+        StructuredMedicineRow(
+            source_page=1, row_number=1, batch_number_raw="CSDP26115",
+            invoice_quantity_raw="10", billing_rate_raw="171.09", taxable_value_raw="1710.90", net_amount_raw="1710.90",
+        ),
+    ])
+    dummy = OcrPageResult(engine="paddleocr-js", page_number=2, width=100, height=100, orig_width=100, orig_height=100, full_text="")
+    assert reconcile_subtotal_folded_rows([folded, valid_disc], dummy) is True
+    assert folded.paid_quantity == "100"
+    assert folded.discount_amount is None
+    assert folded.taxable_value == "20083.00"
+    assert folded.cgst_amount == "502.08"
+    assert folded.sgst_amount == "502.08"
+    assert folded.net_amount == "21087.16"
+    assert folded.warnings
+    # Valid discounted row must never be touched.
+    assert valid_disc.paid_quantity == "60"
+    assert valid_disc.taxable_value == "2053.08"
+
+
+def test_save_batch_clears_net_rate_misplaced_in_discount_amount(tmp_path: Path, monkeypatch):
+    from backend import pipeline
+    from backend.schemas import MedicineBatchResponse
+
+    db_path = tmp_path / "net_rate_disc.db"
+    monkeypatch.setenv("MEDIFLOW_DB_PATH", str(db_path))
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    config.ensure_data_dirs()
+    db.init_db()
+    now = db.utc_now()
+    with db.get_conn(write=True) as conn:
+        conn.execute("INSERT INTO scan_sessions (id, created_by, status, created_at, updated_at) VALUES ('ses_n', 'op', 'processing', ?, ?)", (now, now))
+        conn.execute("INSERT INTO uploaded_photos (id, session_id, original_filename, content_type, file_size, sha256, width, height, original_path, enhanced_path, upload_order, doc_type, created_at) VALUES ('pht_n', 'ses_n', 'n.jpg', 'image/jpeg', 10, 'abc', 100, 100, '/tmp/n.jpg', '/tmp/n.jpg', 1, 'invoice_header', ?)", (now,))
+        conn.execute("INSERT INTO invoice_groups (id, session_id, label, status, is_non_invoice, created_at, updated_at) VALUES ('grp_n', 'ses_n', 'N', 'processing', 0, ?, ?)", (now, now))
+        conn.execute("INSERT INTO invoice_headers (group_id, supplier_name, invoice_number, updated_at) VALUES ('grp_n', 'N', '004/26/S/7300', ?)", (now,))
+        conn.execute("INSERT INTO extraction_batches (id, group_id, batch_index, photo_ids_json, page_numbers_json, status) VALUES ('bat_n', 'grp_n', 0, '[\"pht_n\"]', '[1]', 'running')")
+        parsed = MedicineBatchResponse.model_validate({
+            "header": {"taxable_total": "5808.00"},
+            "items": [
+                {"source_page": 1, "row_number": 1, "item_name": "LIPITAB ASP 10 CAPS", "paid_quantity": "200", "billing_rate": "29.04", "discount_amount": "29.04", "taxable_value": "5808.00", "net_amount": "6098.40"},
+            ],
+        })
+        pipeline._save_batch(
+            conn,
+            {"id": "bat_n", "group_id": "grp_n", "pages": [(1, {"id": "pht_n", "identity_json": "{}"})]},
+            parsed,
+            {"provider": "gemini", "model": "test", "prompt_tokens": 0, "completion_tokens": 0, "raw_json": {}},
+        )
+    grp = db.get_group_detail("grp_n")
+    assert grp["items"][0]["discount_amount"] is None
+
