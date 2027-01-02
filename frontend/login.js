@@ -3,6 +3,13 @@ const usernameInput = document.getElementById('username');
 const passwordInput = document.getElementById('password');
 const errorBox = document.getElementById('loginError');
 const submitBtn = document.getElementById('loginBtn');
+const vaultKeptNotice = document.getElementById('vaultKeptNotice');
+
+try {
+  if (vaultKeptNotice && sessionStorage.getItem('mediflow_vault_kept') === '1') {
+    vaultKeptNotice.hidden = false;
+  }
+} catch {}
 
 function showError(message) {
   errorBox.textContent = message;
@@ -32,6 +39,7 @@ form.addEventListener('submit', async (event) => {
     if (!response.ok) {
       throw new Error(data?.detail || `Sign in failed (HTTP ${response.status}).`);
     }
+    try { sessionStorage.removeItem('mediflow_vault_kept'); } catch {}
     window.location.replace('/');
   } catch (error) {
     showError(error.message || 'Unable to sign in right now.');

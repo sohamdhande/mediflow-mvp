@@ -264,11 +264,14 @@ def login(payload: LoginPayload, request: Request, response: Response) -> dict[s
 
 
 @app.post("/api/auth/logout")
-def logout(request: Request, response: Response) -> dict[str, str]:
+def logout(request: Request, response: Response) -> dict[str, Any]:
     verify_same_origin(request)
     destroy_session(request)
     clear_session_cookie(response, request)
-    return {"status": "signed_out"}
+    return {
+        "status": "signed_out",
+        "persistent_storage": config.is_storage_confirmed_persistent(),
+    }
 
 
 @app.get("/api/auth/me")
@@ -291,6 +294,7 @@ def health(request: Request) -> dict[str, Any]:
         "ai_configured": configured,
         "model": cfg.get("model"),
         "temporary_storage": os.getenv("MEDIFLOW_TEMPORARY_STORAGE", "").lower() == "true",
+        "persistent_storage": config.is_storage_confirmed_persistent(),
         "max_file_bytes": config.MAX_FILE_BYTES,
         "max_total_upload_bytes": config.MAX_TOTAL_UPLOAD_BYTES,
         "max_photos": config.MAX_INVOICE_PAGES,

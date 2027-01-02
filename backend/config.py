@@ -110,3 +110,8 @@ def has_real_api_key(value: str | None) -> bool:
         return False
     return not stripped.lower().startswith(PLACEHOLDER_KEY_PREFIXES)
 
+
+def is_storage_confirmed_persistent() -> bool:
+    """Return True only when server storage is explicitly marked persistent."""
+    return os.getenv("MEDIFLOW_TEMPORARY_STORAGE", "").strip().lower() == "false"
+

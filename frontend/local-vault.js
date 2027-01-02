@@ -231,10 +231,18 @@
     return res;
   }
 
+  async function flushPendingSave(username, apiFetch, onStatus) {
+    if (!saveTimer || !username) return null;
+    window.clearTimeout(saveTimer);
+    saveTimer = null;
+    return await saveFromServer(username, apiFetch, onStatus);
+  }
+
   window.MediFlowVault = {
     SCHEMA_VERSION,
     syncOnStartup,
     scheduleSave,
+    flushPendingSave,
     saveFromServer,
     clearUser,
     exportBackupFile,

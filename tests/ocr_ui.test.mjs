@@ -178,3 +178,83 @@ test('unmapped columns expand safely and partial exports remain visible', () => 
   assert.equal(elements.invoiceLayouts.hidden,true);
   assert.equal(elements.invoiceLayouts.innerHTML,'');
 });
+
+test('logout keeps device backup unless server confirms persistent storage', async () => {
+  const makeSessionStorage = () => {
+    const map = new Map();
+    return {
+      getItem: k => map.get(k) ?? null,
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: k => map.delete(k),
+    };
+  };
+  const runLogout = async ({persistent, fetchImpl}) => {
+    const events = [];
+    const sessionStorage = makeSessionStorage();
+    const {run, elements} = ui();
+    const ctx = vm.createContext({
+      document: {getElementById: id => elements[id], addEventListener() {}, querySelectorAll: () => []},
+      window: {
+        addEventListener() {}, setTimeout() {}, clearTimeout() {},
+        location: {replace: url => events.push(['redirect', url])},
+        MediFlowVault: {
+          flushPendingSave: async () => events.push(['flush']),
+          clearUser: async u => events.push(['clear', u]),
+        },
+      },
+      sessionStorage,
+      fetch: fetchImpl || (async () => ({ok: true, json: async () => ({status: 'signed_out', persistent_storage: persistent})})),
+      console, AbortController, URL, setTimeout: cb => queueMicrotask(cb),
+    });
+    vm.runInContext(fs.readFileSync('frontend/app.js', 'utf8'), ctx);
+    vm.runInContext('state.username = "op1"; state.persistentStorage = ' + String(Boolean(persistent)) + '; wireEvents();', ctx);
+    await elements.logoutBtn.handlers.click();
+    return {events, sessionStorage, toast: elements.toast.textContent};
+  };
+
+  const kept = await runLogout({persistent: false});
+  assert.deepEqual(kept.events, [['flush'], ['redirect', '/login']]);
+  assert.equal(kept.sessionStorage.getItem('mediflow_vault_kept'), '1');
+
+  const cleared = await runLogout({persistent: true});
+  assert.deepEqual(cleared.events, [['clear', 'op1'], ['redirect', '/login']]);
+  assert.equal(cleared.sessionStorage.getItem('mediflow_vault_kept'), null);
+
+  const failed = await runLogout({
+    persistent: true,
+    fetchImpl: async () => ({ok: false, status: 500, json: async () => ({})}),
+  });
+  assert.deepEqual(failed.events, []);
+  assert.match(failed.toast, /Device backup kept/);
+
+  const offline = await runLogout({
+    persistent: true,
+    fetchImpl: async () => { throw new Error('offline'); },
+  });
+  assert.deepEqual(offline.events, []);
+  assert.match(offline.toast, /Device backup kept/);
+
+  // Login screen shows notice when mediflow_vault_kept is set and clears it on sign-in.
+  const loginEls = {
+    loginForm: {addEventListener(k, cb) { this[k] = cb; }},
+    username: {value: 'op1'},
+    password: {value: 'pw'},
+    loginError: {hidden: true, textContent: ''},
+    loginBtn: {disabled: false, textContent: ''},
+    vaultKeptNotice: {hidden: true},
+  };
+  const ss = makeSessionStorage();
+  ss.setItem('mediflow_vault_kept', '1');
+  const redirects = [];
+  const loginCtx = vm.createContext({
+    document: {getElementById: id => loginEls[id]},
+    window: {location: {replace: url => redirects.push(url)}},
+    sessionStorage: ss,
+    fetch: async () => ({ok: true, text: async () => '{}'}),
+  });
+  vm.runInContext(fs.readFileSync('frontend/login.js', 'utf8'), loginCtx);
+  assert.equal(loginEls.vaultKeptNotice.hidden, false);
+  await loginEls.loginForm.submit({preventDefault() {}});
+  assert.equal(ss.getItem('mediflow_vault_kept'), null);
+  assert.deepEqual(redirects, ['/']);
+});

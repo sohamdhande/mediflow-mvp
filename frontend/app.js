@@ -21,6 +21,7 @@ const state = {
   historySeq: 0,
   username: null,
   isAdmin: false,
+  persistentStorage: false,
   processing: null,
   uploading: false,
   evidenceSeq: 0,
@@ -1520,6 +1521,7 @@ async function checkHealth() {
     $('aiStatus').title = data.ai_configured ? data.model : 'AI not configured';
     $('aiStatus').innerHTML = `<span class="status-dot"></span><span>${data.ai_configured ? escapeHtml(modelLabel) : 'AI not configured'}</span>`;
     $('storageNotice').hidden = !data.temporary_storage;
+    state.persistentStorage = data.persistent_storage === true;
     const trial = data.ai_provider === 'nvidia';
     $('apiNotice').hidden = Boolean(data.ai_configured) && !trial;
     if (!data.ai_configured) $('apiNotice').textContent = data.error || `Ask the server administrator to configure ${modelLabel}.`;
@@ -1539,8 +1541,28 @@ function wireEvents() {
   $('mobileMenu').addEventListener('click', () => $('sidebar').classList.toggle('open'));
   $('logoutBtn').addEventListener('click', async () => {
     const currentUser = state.username;
-    await fetch('/api/auth/logout', {method: 'POST'});
-    await window.MediFlowVault?.clearUser?.(currentUser).catch(() => {});
+    if (!state.persistentStorage) {
+      await window.MediFlowVault?.flushPendingSave?.(currentUser, apiFetch, updateVaultStatus).catch(() => {});
+    }
+    let persistent = false;
+    try {
+      const res = await fetch('/api/auth/logout', {method: 'POST'});
+      if (!res.ok) {
+        toast(`Sign out failed (HTTP ${res.status}). Device backup kept.`);
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      persistent = data?.persistent_storage === true;
+    } catch {
+      toast('Could not reach server to sign out. Device backup kept.');
+      return;
+    }
+    if (persistent) {
+      await window.MediFlowVault?.clearUser?.(currentUser).catch(() => {});
+      try { sessionStorage.removeItem('mediflow_vault_kept'); } catch {}
+    } else {
+      try { sessionStorage.setItem('mediflow_vault_kept', '1'); } catch {}
+    }
     window.location.replace('/login');
   });
 
@@ -2123,7 +2145,8 @@ function updateVaultStatus(status) {
   const kb = status.sizeBytes ? ` · ${(status.sizeBytes / 1024).toFixed(status.sizeBytes > 10240 ? 0 : 1)} KB` : '';
   const when = status.savedAt ? ` · Saved ${new Date(status.savedAt).toLocaleString()}` : '';
   const offline = status.offline ? ' (offline copy)' : '';
-  el.textContent = `${c.suppliers || 0} suppliers · ${c.templates || 0} templates · ${c.layouts || 0} layouts · ${c.groups || 0} invoices${kb}${when}${offline} · No photos`;
+  const keepNote = state.persistentStorage ? '' : ' · Kept on this device when you sign out';
+  el.textContent = `${c.suppliers || 0} suppliers · ${c.templates || 0} templates · ${c.layouts || 0} layouts · ${c.groups || 0} invoices${kb}${when}${offline} · No photos${keepNote}`;
 }
 
 async function handleVaultRestored(res) {
