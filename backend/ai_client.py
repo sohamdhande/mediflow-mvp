@@ -24,8 +24,8 @@ Result = TypeVar("Result")
 # Shared by sessions, single-batch retries and the legacy endpoint. No database
 # transaction is held while waiting for a worker or for the provider.
 MAX_INLINE_RETRY_SECONDS = 2.0
-MAX_RATE_LIMIT_WAIT_SECONDS = 75.0
-MAX_SCHEDULED_RATE_RETRIES = 2
+MAX_RATE_LIMIT_WAIT_SECONDS = 120.0
+MAX_SCHEDULED_RATE_RETRIES = 6
 _workers = ThreadPoolExecutor(max_workers=config.AI_MAX_CONCURRENCY, thread_name_prefix="mediflow-ai")
 
 
@@ -181,6 +181,17 @@ def _extract_otpm_limit(exc: Exception) -> int | None:
     return None
 
 
+def _is_gemini_3_or_newer(model: str) -> bool:
+    m = (model or "").strip().lower()
+    match = re.match(r"^gemini-(\d+)(?:\.(\d+))?", m)
+    return bool(match and int(match.group(1)) >= 3)
+
+
+def _is_daily_quota_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("per day", "perday", "rpd", "daily quota", "requests per day"))
+
+
 def _generation_options(cfg: dict[str, Any], max_tokens: int, *, effort_override: str | None = None) -> dict[str, Any]:
     if cfg.get("provider") == "nvidia":
         return {"max_tokens": max_tokens, "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
@@ -188,17 +199,32 @@ def _generation_options(cfg: dict[str, Any], max_tokens: int, *, effort_override
         # The vision Flash endpoint uses max_tokens and prompt-directed JSON.
         return {"max_tokens": max_tokens, "extra_body": {"thinking": {"type": "disabled"}}}
     if cfg.get("provider") == "gemini":
+        model = str(cfg.get("model", ""))
         opts: dict[str, Any] = {"response_format": {"type": "json_object"}, "max_tokens": max_tokens}
-        # Default to "medium" thinking on Flash for accuracy; override via GEMINI_REASONING_EFFORT ("none"|"low"|"medium"|"high"|"default").
-        if "flash" in str(cfg.get("model", "")).lower():
+        # Default to "medium" thinking on Flash for accuracy.
+        # Gemini 3.x (including gemini-3.8-flash) only accepts "low"|"medium"|"high" (not "none"/"minimal")
+        # and deprecates temperature/top_p/top_k.
+        if "flash" in model.lower():
             effort = (effort_override if effort_override is not None else os.getenv("GEMINI_REASONING_EFFORT", "medium")).strip().lower()
-            if effort and effort != "default":
+            if _is_gemini_3_or_newer(model):
+                if effort in ("none", "minimal"):
+                    effort = "low"
+                if effort in ("low", "medium", "high"):
+                    opts["reasoning_effort"] = effort
+            elif effort and effort != "default":
                 opts["reasoning_effort"] = effort
         return opts
     options = {"response_format": {"type": "json_object"}, "max_completion_tokens": max_tokens}
     if cfg.get("provider") == "groq" and cfg["model"] == "qwen/qwen3.8-27b":
         options["reasoning_effort"] = "none"
     return options
+
+
+def _temperature_kwargs(cfg: dict[str, Any], value: float) -> dict[str, float]:
+    # Gemini 3.x deprecates temperature; omit it on Gemini 3+ requests.
+    if cfg.get("provider") == "gemini" and _is_gemini_3_or_newer(str(cfg.get("model", ""))):
+        return {}
+    return {"temperature": value}
 
 
 def call_json_completion(
@@ -233,7 +259,7 @@ def call_json_completion(
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_content},
                 ],
-                temperature=temperature,
+                **_temperature_kwargs(cfg, temperature),
                 **gen_opts,
                 stream=False,
             )
@@ -241,16 +267,28 @@ def call_json_completion(
             content = choice.message.content if choice and choice.message else None
             last_finish = getattr(choice, "finish_reason", None) if choice else None
             if last_finish == "length":
-                # Auto-retry truncation once on Gemini by dropping thinking or raising completion cap.
+                # Auto-retry truncation once on Gemini:
+                # - Gemini 3.x: drop to "low" (never "none") or raise cap up to 65536.
+                # - Gemini 2.5: drop thinking ("none") or raise cap up to 24576.
                 if not retried_truncation and cfg.get("provider") == "gemini":
-                    if gen_opts.get("reasoning_effort") not in (None, "none"):
-                        retried_truncation = True
-                        effort_override = "none"
-                        continue
-                    if max_retries > 0 and max_tokens < 24576:
-                        retried_truncation = True
-                        max_tokens = min(24576, max_tokens * 2)
-                        continue
+                    if _is_gemini_3_or_newer(model):
+                        if gen_opts.get("reasoning_effort") in ("medium", "high"):
+                            retried_truncation = True
+                            effort_override = "low"
+                            continue
+                        if max_retries > 0 and max_tokens < 65536:
+                            retried_truncation = True
+                            max_tokens = min(65536, max_tokens * 2)
+                            continue
+                    else:
+                        if gen_opts.get("reasoning_effort") not in (None, "none"):
+                            retried_truncation = True
+                            effort_override = "none"
+                            continue
+                        if max_retries > 0 and max_tokens < 24576:
+                            retried_truncation = True
+                            max_tokens = min(24576, max_tokens * 2)
+                            continue
                 setting = {"zai": "ZAI_MAX_COMPLETION_TOKENS", "nvidia": "NVIDIA_MAX_COMPLETION_TOKENS", "gemini": "GEMINI_MAX_COMPLETION_TOKENS"}.get(
                     cfg.get("provider"), "AI_MAX_COMPLETION_TOKENS"
                 )
@@ -323,6 +361,13 @@ def call_json_completion(
                     attempt_count=attempt + 1,
                 ) from exc
             if is_rl:
+                if _is_daily_quota_error(exc):
+                    raise AIExtractionError(
+                        "Daily free-tier API quota reached. Retry after quota reset; MediFlow will not switch to a paid model.",
+                        retryable=False,
+                        http_status=last_status or 429,
+                        attempt_count=attempt + 1,
+                    ) from exc
                 suggested = _extract_retry_after_seconds(exc)
                 if suggested is not None and suggested > MAX_RATE_LIMIT_WAIT_SECONDS:
                     raise AIExtractionError(
@@ -374,7 +419,7 @@ def _repair_json(client: Any, cfg: dict[str, Any], broken_text: str, max_tokens:
             {"role": "system", "content": JSON_REPAIR_SYSTEM_PROMPT},
             {"role": "user", "content": f"Fix this JSON syntax only:\n\n{broken_text}"},
         ],
-        temperature=0.0,
+        **_temperature_kwargs(cfg, 0.0),
         **_generation_options(cfg, max_tokens),
         stream=False,
     )

@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from backend import config, db
 from backend.ai_client import AIExtractionError, call_json_completion, client_scope, ordered_jobs
 from backend.grouping import group_photos_by_identity, norm_gstin, norm_invoice_no
-from backend.preprocess import compute_sha256, image_file_to_data_url, preprocess_and_store
+from backend.preprocess import compute_sha256, image_file_to_data_url, original_photo_to_data_url, preprocess_and_store
 from backend.prompts import IDENTITY_SYSTEM_PROMPT, MEDICINE_EXTRACTION_SYSTEM_PROMPT, SINGLE_PAGE_SYSTEM_PROMPT
 from backend.schemas import IdentityBatchResponse, MedicineBatchResponse, SinglePageResponse
 from backend.validation import HEADER_AMOUNTS, to_decimal, validate_group
@@ -302,7 +302,7 @@ def _read_page(
         )
     content = [
         {"type": "text", "text": prompt_text},
-        {"type": "image_url", "image_url": {"url": image_file_to_data_url(photo["enhanced_path"])}},
+        {"type": "image_url", "image_url": {"url": original_photo_to_data_url(photo)}},
     ]
     call_cfg = dict(cfg, effort_override=effort_override) if effort_override else cfg
     parsed, meta = call_json_completion(
@@ -430,7 +430,7 @@ def _classify_photos(session_id: str, photo_rows: list[dict[str, Any]], ai_clien
     dup_map: dict[str, str] = {p["id"]: p["is_duplicate_of"] for p in photo_rows if p.get("is_duplicate_of")}
     identity_by_photo = {p["id"]: p["identity"] for p in photo_rows if p.get("identity")}
 
-    batch_size = config.IMAGES_PER_REQUEST
+    batch_size = int(ai_cfg.get("images_per_request") or config.IMAGES_PER_REQUEST)
 
     def classify_chunk(offset: int) -> dict[str, dict[str, Any]]:
         chunk = unique_photos[offset : offset + batch_size]
@@ -448,8 +448,7 @@ def _classify_photos(session_id: str, photo_rows: list[dict[str, Any]], ai_clien
             user_content.append(
                 {
                     "type": "image_url",
-                    # Use a smaller 1280px copy for Stage 2/3 classification/identity to stay well under Groq's ITPM limit.
-                    "image_url": {"url": image_file_to_data_url(p["enhanced_path"], max_dim=1280, quality=82)},
+                    "image_url": {"url": original_photo_to_data_url(p)},
                 }
             )
         parsed, _meta = call_json_completion(
@@ -651,7 +650,7 @@ def _claim_batches(session_id: str | None, group_id: str | None, batch_id: str |
             _refresh_session_status_in_conn(conn, session_id)
             return []
         photos = {r["id"]: r for r in conn.execute(
-            "SELECT id, enhanced_path, doc_type, identity_json, is_duplicate_of FROM uploaded_photos WHERE session_id = ?",
+            "SELECT id, original_path, enhanced_path, preprocess_notes_json, doc_type, identity_json, is_duplicate_of FROM uploaded_photos WHERE session_id = ?",
             (session_id,),
         )}
         jobs = []
@@ -1407,7 +1406,7 @@ def _extract_batch(job: dict[str, Any], client: Any, cfg: dict[str, Any]) -> tup
         user_content.append(
             {
                 "type": "image_url",
-                "image_url": {"url": image_file_to_data_url(p["enhanced_path"])},
+                "image_url": {"url": original_photo_to_data_url(p)},
             }
         )
 

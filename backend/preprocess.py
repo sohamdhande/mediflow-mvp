@@ -116,9 +116,74 @@ def preprocess_and_store(
         raise HTTPException(status_code=400, detail="One uploaded file is not a valid or safe image.") from exc
 
 
+def _mime_for_path(path: str | Path) -> str:
+    suffix = Path(path).suffix.lower()
+    if suffix == ".png":
+        return "image/png"
+    if suffix == ".webp":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _detected_rotation_angle(photo: dict[str, Any]) -> int:
+    import json as _json
+    import re as _re
+
+    angle = photo.get("rotation_angle")
+    if isinstance(angle, int) and angle in (90, 180, 270):
+        return angle
+    notes = photo.get("preprocess_notes")
+    if notes is None and photo.get("preprocess_notes_json"):
+        try:
+            notes = _json.loads(photo["preprocess_notes_json"])
+        except (TypeError, ValueError):
+            notes = []
+    for note in notes or ():
+        m = _re.search(r"Rotated (\d+)° counterclockwise", str(note))
+        if m and int(m.group(1)) in (90, 180, 270):
+            return int(m.group(1))
+    return 0
+
+
+def original_photo_to_data_url(photo: dict[str, Any]) -> str:
+    """Send full-resolution original bytes without resize, sharpening, or contrast changes.
+
+    Only applies lossless EXIF/90°-multiple rotation when the photo needs uprighting.
+    Falls back to enhanced_path only if original_path is absent on disk.
+    """
+    photo = dict(photo)
+    orig = photo.get("original_path")
+    path = orig if orig and Path(orig).is_file() else photo.get("enhanced_path")
+    if not path or not Path(path).is_file():
+        raise FileNotFoundError("Photo file is missing.")
+    using_orig = bool(orig and path == orig)
+    if not using_orig:
+        return image_file_to_data_url(path)
+
+    rotation = _detected_rotation_angle(photo)
+    with Image.open(path) as img:
+        orientation = img.getexif().get(274, 1)
+        if orientation not in range(2, 9) and not rotation:
+            data = Path(path).read_bytes()
+            mime = Image.MIME.get(img.format or "", _mime_for_path(path))
+            return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+        ImageOps.exif_transpose(img, in_place=True)
+        out_img = img.rotate(rotation, expand=True) if rotation else img
+        out = io.BytesIO()
+        if img.format == "PNG":
+            out_img.save(out, format="PNG")
+            mime = "image/png"
+        else:
+            rgb = out_img if out_img.mode == "RGB" else _to_rgb_white_bg(out_img)
+            rgb.save(out, format="JPEG", quality=95, subsampling=0)
+            mime = "image/jpeg"
+        return f"data:{mime};base64,{base64.b64encode(out.getvalue()).decode('ascii')}"
+
+
 def image_file_to_data_url(path: str | Path, max_dim: int | None = None, quality: int = 88) -> str:
     if max_dim is None:
         data = Path(path).read_bytes()
+        mime = _mime_for_path(path)
     else:
         with Image.open(path) as img:
             if img.mode != "RGB":
@@ -127,6 +192,7 @@ def image_file_to_data_url(path: str | Path, max_dim: int | None = None, quality
             out = io.BytesIO()
             img.save(out, format="JPEG", quality=quality, optimize=True)
             data = out.getvalue()
+            mime = "image/jpeg"
     encoded = base64.b64encode(data).decode("ascii")
-    return f"data:image/jpeg;base64,{encoded}"
+    return f"data:{mime};base64,{encoded}"
 

@@ -300,7 +300,7 @@ def health(request: Request) -> dict[str, Any]:
         "max_photos": config.MAX_INVOICE_PAGES,
         "max_invoice_pages": config.MAX_INVOICE_PAGES,
         "max_session_photos": config.MAX_SESSION_PHOTOS,
-        "images_per_request": config.IMAGES_PER_REQUEST,
+        "images_per_request": cfg["images_per_request"],
         "ai_max_concurrency": config.AI_MAX_CONCURRENCY,
         "single_pass": cfg["single_pass"],
         "extraction_mode": cfg["extraction_mode"],

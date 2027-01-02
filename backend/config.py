@@ -57,7 +57,7 @@ def get_ai_settings() -> dict[str, object]:
         missing_msg = "Set NVIDIA_API_KEY in the backend .env for synthetic prototype scans only."
     elif provider == "gemini":
         api_key = os.getenv("GEMINI_API_KEY")
-        model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
         base_url = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
         missing_msg = "AI is not configured. Add GEMINI_API_KEY to the backend .env file, then restart the server."
     elif provider == "openai":
@@ -76,7 +76,16 @@ def get_ai_settings() -> dict[str, object]:
         "nvidia": "NVIDIA_MAX_COMPLETION_TOKENS",
         "gemini": "GEMINI_MAX_COMPLETION_TOKENS",
     }
-    single_pass = provider in token_setting or (provider == "groq" and IMAGES_PER_REQUEST == 1)
+    images_per_request = 1 if provider == "gemini" else IMAGES_PER_REQUEST
+    single_pass = provider in token_setting or (provider == "groq" and images_per_request == 1)
+    # Never auto-switch Gemini to a different/paid model unless explicitly opted in.
+    escalation_model = (
+        os.getenv("GEMINI_ESCALATION_MODEL", "").strip()
+        if provider == "gemini" and os.getenv("GEMINI_AUTO_ESCALATE", "false").lower() in ("1", "true", "yes")
+        else ""
+    )
+    if escalation_model and "pro" in escalation_model.lower():
+        escalation_model = ""
     return {
         "provider": provider,
         "api_key": api_key,
@@ -90,14 +99,11 @@ def get_ai_settings() -> dict[str, object]:
             token_setting.get(provider, "AI_MAX_COMPLETION_TOKENS"),
             "24576" if provider == "gemini" else "8192",
         )),
+        "images_per_request": images_per_request,
         "row_rereads": min(3, max(0, int(os.getenv("GRID_ROW_REREADS", "3")))),
         "extraction_mode": os.getenv("EXTRACTION_MODE", "grid").strip().lower(),
         "single_pass": os.getenv("EXTRACTION_MODE", "grid").strip().lower() == "grid" or os.getenv("AI_SINGLE_PASS", str(single_pass)).lower() in ("1", "true", "yes"),
-        "escalation_model": (
-            os.getenv("GEMINI_ESCALATION_MODEL", "gemini-pro-latest").strip()
-            if provider == "gemini" and os.getenv("GEMINI_AUTO_ESCALATE", "false").lower() in ("1", "true", "yes")
-            else ""
-        ),
+        "escalation_model": escalation_model,
         "dense_row_threshold": max(1, int(os.getenv("GEMINI_DENSE_ROW_THRESHOLD", "10"))),
     }
 

@@ -1013,7 +1013,8 @@ def test_cloud_single_pass_requests(client, monkeypatch, provider, key, host, mo
     files = [(f"{i}.jpg", "image/jpeg", make_jpeg(marker=i)) for i in (2, 1, 3, 3)]
     sid, _ = pipeline.create_session_with_photos(files=files, created_by="tester")
     uploaded = db.get_session_detail(sid)["photos"]
-    images = {image_file_to_data_url(photo["enhanced_path"]): i for i, photo in zip((2, 1, 3), uploaded)}
+    from backend.preprocess import original_photo_to_data_url
+    images = {original_photo_to_data_url(photo): i for i, photo in zip((2, 1, 3), uploaded)}
     requests = []
 
     def send(request):

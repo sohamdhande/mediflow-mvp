@@ -14,21 +14,23 @@ services:
       - key: AI_PROVIDER
         value: gemini
       - key: GEMINI_MODEL
-        value: gemini-2.5-flash
+        value: gemini-3.8-flash
       - key: GEMINI_REASONING_EFFORT
         value: medium
       - key: GEMINI_AUTO_ESCALATE
         value: "false"
+      - key: AI_IMAGES_PER_REQUEST
+        value: "1"
       - key: AI_REQUEST_TIMEOUT_SECONDS
         value: "60"
       - key: GEMINI_ESCALATION_MODEL
-        value: gemini-flash-latest
+        value: ""
       - key: GEMINI_DENSE_ROW_THRESHOLD
         value: "10"
       - key: GEMINI_MAX_COMPLETION_TOKENS
         value: "24576"
       - key: AI_MAX_CONCURRENCY
-        value: "2"
+        value: "1"
       - key: AUTH_COOKIE_SECURE
         value: "true"
       - key: GEMINI_API_KEY
