@@ -104,12 +104,12 @@ def test_tax_summary_and_duplicate_labels():
 
 def test_qr_is_corroboration_only_and_deduplicates_repeated_pages():
     claims = dict(SellerGstin="27AAACL1069K1ZF", DocNo="X/1", DocDt="29/12/2026",
-                  Irn="a"*64, ItemCnt=2, TotInvVal="100.02")
+                  Irn="a"*64, ItemCnt=2, TotInvVal="100.00")
     body = base64.urlsafe_b64encode(json.dumps(dict(data=json.dumps(claims))).encode()).rstrip(b"=")
     qr = parse_payload(b"e30." + body + b".abc")
     assert qr and qr["signature_verified"] is False
     pages = [dict(role="invoice_page", identity=dict(einvoice_qr=qr))] * 2
-    header = dict(invoice_number="X/1", invoice_date="29.12.2026", invoice_total="100.00", round_off="-0.02")
+    header = dict(invoice_number="X/1", invoice_date="29.12.2026", invoice_total="100.02", round_off="-0.02")
     assert list(discrepancies(header, pages, [{}, {}], True)) == []
     header.update(invoice_number="X1", invoice_total="110.00")
     assert [k for k, _ in discrepancies(header, pages, [], True)] == ["invoice_number", "invoice_total", None]

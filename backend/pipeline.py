@@ -73,7 +73,7 @@ ITEM_FIELDS = (
 
 def create_session_with_photos(
     *,
-    files: list[tuple[str, str, bytes]],
+    files: list[tuple[str, str, bytes | Path]],
     created_by: str,
     title: str | None = None,
     idempotency_key: str | None = None,
@@ -82,8 +82,19 @@ def create_session_with_photos(
     Create a ScanSession and persist Stage 1 preprocessed photos.
     Returns (session_id, was_existing_idempotent).
     """
+    import hashlib
+
     idempotency_key = (idempotency_key or "").strip() or None
-    digests = [compute_sha256(raw) for _, _, raw in files]
+    digests = []
+    for _, _, raw_or_path in files:
+        if isinstance(raw_or_path, Path):
+            h = hashlib.sha256()
+            with raw_or_path.open("rb") as fh:
+                while chunk := fh.read(1024 * 1024):
+                    h.update(chunk)
+            digests.append(h.hexdigest())
+        else:
+            digests.append(compute_sha256(raw_or_path))
 
     def find_existing(conn: Any) -> str | None:
         if not idempotency_key:
@@ -112,7 +123,8 @@ def create_session_with_photos(
     last_angle: int | None = None
     saved = False
     try:
-        for order, (filename, _content_type, raw) in enumerate(files, start=1):
+        for order, (filename, _content_type, raw_or_path) in enumerate(files, start=1):
+            raw = raw_or_path.read_bytes() if isinstance(raw_or_path, Path) else raw_or_path
             photo_id = db.new_id("pht")
             ext = Path(filename or "page.jpg").suffix or ".jpg"
             digest = digests[order - 1]
@@ -176,10 +188,14 @@ def create_session_with_photos(
 
 
 def _find_matching_supplier(conn: Any, gstin: str | None) -> dict[str, Any] | None:
-    norm = norm_gstin(gstin)
-    if not norm:
+    from backend.supplier_memory import find_supplier_suggestion
+
+    if not norm_gstin(gstin):
         return None
-    row = conn.execute("SELECT * FROM suppliers WHERE gstin = ?", (norm,)).fetchone()
+    hit = find_supplier_suggestion(conn, gstin, None)
+    if not hit or hit["match_type"] != "gstin":
+        return None
+    row = conn.execute("SELECT * FROM suppliers WHERE id = ?", (hit["supplier"]["id"],)).fetchone()
     return db.serialize_supplier(row) if row else None
 
 
@@ -247,7 +263,7 @@ def classify_and_group_session(session_id: str, *, ai_client: Any = None, ai_cfg
         with client_scope(ai_client, ai_cfg) as (client, cfg):
             _classify_photos(session_id, photos, client, cfg, read_items)
     except Exception as exc:
-        with db.get_conn() as conn:
+        with db.get_conn(write=True) as conn:
             conn.execute("UPDATE scan_sessions SET status = 'failed', updated_at = ? WHERE id = ? AND status = 'classifying'",
                          (db.utc_now(), session_id))
         if isinstance(exc, AIExtractionError):
@@ -398,6 +414,12 @@ def _apply_page_reads(conn: Any, gid: str, reads: dict[str, Any], photos: dict[s
         conn.execute("UPDATE extraction_batches SET attempt_count=?, started_at=? WHERE id=?",
                      (meta["attempt_count"], db.utc_now(), batch["id"]))
         _save_batch(conn, job, parsed, meta)
+    grow = conn.execute("SELECT supplier_id FROM invoice_groups WHERE id = ?", (gid,)).fetchone()
+    if grow and grow["supplier_id"]:
+        from backend.supplier_memory import apply_remembered_item_codes
+        srow = conn.execute("SELECT * FROM suppliers WHERE id = ?", (grow["supplier_id"],)).fetchone()
+        if srow:
+            apply_remembered_item_codes(conn, dict(srow), gid)
     _validate_in_conn(conn, gid)
 
 
@@ -443,7 +465,7 @@ def _classify_photos(session_id: str, photo_rows: list[dict[str, Any]], ai_clien
         if parsed.warnings:
             identities[chunk[0]["id"]]["warnings"].extend(parsed.warnings)
         # Resume interrupted classification without paying again for successful photos.
-        with db.get_conn() as conn:
+        with db.get_conn(write=True) as conn:
             conn.executemany("UPDATE uploaded_photos SET identity_json=? WHERE id=?",
                              [(db.json_dumps(ident), pid) for pid, ident in identities.items()])
         return identities

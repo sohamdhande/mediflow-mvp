@@ -111,7 +111,8 @@ def discrepancies(header, pages, items, complete):
                     continue
                 amount = to_decimal(value)
                 delta = to_decimal(header.get("round_off")) or Decimal(0)
-                matches = amount in (to_decimal(printed), to_decimal(printed) + delta)
+                # IRP TotInvVal is the final rounded invoice value; scan may hold pre-round sum.
+                matches = amount in (to_decimal(printed), to_decimal(printed) - delta)
             elif (key == "invoice_number" and header.get("irn")
                   and header["irn"].lower() == qr["irn"].lower()
                   and header.get("supplier_gstin") == qr["supplier_gstin"]):

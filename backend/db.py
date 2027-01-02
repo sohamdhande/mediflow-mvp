@@ -181,6 +181,15 @@ def init_db() -> None:
             group_id TEXT PRIMARY KEY REFERENCES invoice_groups(id) ON DELETE CASCADE,
             summary_json TEXT NOT NULL
         )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS auth_sessions (
+            sid TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            last_seen REAL NOT NULL,
+            expires_at REAL NOT NULL
+        )""")
         if "005_invoice_layouts" not in applied:
             conn.execute((config.MIGRATIONS_DIR / "005_invoice_layouts.sql").read_text(encoding="utf-8"))
             conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES ('005_invoice_layouts', ?)", (utc_now(),))
@@ -461,6 +470,9 @@ def _load_group_detail(conn: sqlite3.Connection, grow: sqlite3.Row) -> dict[str,
         "reviews": sum(1 for i in g["issues"] if i["severity"] == "review" and not i["acknowledged"]),
         "failed_batches": sum(1 for b in g["batches"] if b["status"] == "failed"),
     }
+    if not g["is_non_invoice"]:
+        from backend.supplier_memory import get_supplier_memory_summary
+        g["supplier_memory"] = get_supplier_memory_summary(conn, g)
     return g
 
 

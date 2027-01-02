@@ -557,3 +557,8 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible {o
 .sup-code-rows { display: grid; gap: 6px; }
 .sup-code-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; align-items: center; }
 @media(max-width: 520px) { .sup-code-row { grid-template-columns: 1fr auto; } .sup-code-row input:first-child { grid-column: 1 / -1; } }
+.supplier-suggestion-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 12px; font-size: 11px; border-color: var(--amber); background: var(--amber-soft); }
+.remember-supplier-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+.sup-learned-details { margin-top: 6px; font-size: 10px; color: var(--muted); }
+.sup-learned-details summary { cursor: pointer; font-weight: 600; }
+.sup-learned-details ul { margin: 4px 0 0 16px; padding: 0; }

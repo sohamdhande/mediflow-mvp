@@ -36,6 +36,7 @@ from backend.grouping import norm_gstin
 from backend.review_policy import CORRECTION_REQUIRED
 from backend.preprocess import normalize_image
 from backend.schemas import (
+    ApplySupplierRequest,
     ApproveGroupRequest,
     LayoutDecision,
     CreateGroupRequest,
@@ -71,8 +72,37 @@ async def lifespan(_app: FastAPI):
     with db.get_conn(write=True) as conn:
         conn.execute("""UPDATE scan_jobs SET status='failed', error='Server restarted. Resume this scan.'
                         WHERE status='running'""")
+    _run_retention_cleanup()
     alerts.send_telegram_alert("✅ MediFlow server started.", key="startup", cooldown=60)
     yield
+
+
+def _run_retention_cleanup() -> None:
+    try:
+        days = int(os.getenv("RETENTION_DAYS", "0") or "0")
+    except ValueError:
+        days = 0
+    if days <= 0:
+        return
+    from datetime import datetime, timedelta, timezone
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="microseconds")
+    removed = []
+    with db.get_conn(write=True) as conn:
+        sids = [r["id"] for r in conn.execute("SELECT id FROM scan_sessions WHERE updated_at < ?", (cutoff,)).fetchall()]
+        for sid in sids:
+            for tbl_sql in (
+                "SELECT file_path FROM generated_exports e JOIN invoice_groups g ON g.id=e.group_id WHERE g.session_id=?",
+                "SELECT crop_path FROM critical_field_evidence e JOIN invoice_groups g ON g.id=e.group_id WHERE g.session_id=? AND e.crop_path IS NOT NULL",
+                "SELECT original_path, enhanced_path FROM uploaded_photos WHERE session_id=?",
+            ):
+                for row in conn.execute(tbl_sql, (sid,)).fetchall():
+                    removed.extend(row[k] for k in row.keys() if row[k])
+            conn.execute("DELETE FROM scan_sessions WHERE id = ?", (sid,))
+    for p in removed:
+        try:
+            Path(p).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 app = FastAPI(title="MediFlow Purchase Scanner", version="0.2.0", lifespan=lifespan)
@@ -287,34 +317,40 @@ async def create_session_route(
             detail=f"Upload between 1 and {config.MAX_SESSION_PHOTOS} photos per session.",
         )
 
-    prepared: list[tuple[str, str, bytes]] = []
-    total_bytes = 0
-    for idx, uploaded in enumerate(files, start=1):
-        ctype = uploaded.content_type or ""
-        fname = uploaded.filename or f"page-{idx}.jpg"
-        if ctype not in config.ALLOWED_TYPES and not fname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-            raise HTTPException(
-                status_code=415,
-                detail=f"Unsupported file type for page {idx} ({fname}). Use JPG, PNG or WEBP.",
-            )
-        raw = await uploaded.read(config.MAX_FILE_BYTES + 1)
-        if not raw:
-            raise HTTPException(status_code=400, detail=f"Page {idx} ({fname}) is empty.")
-        if len(raw) > config.MAX_FILE_BYTES:
-            raise HTTPException(status_code=413, detail=f"Page {idx} exceeds the 12 MB per-photo limit.")
-        total_bytes += len(raw)
-        if total_bytes > config.MAX_TOTAL_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="Total upload exceeds the configured session limit.")
-        prepared.append((fname, ctype or "image/jpeg", raw))
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        prepared: list[tuple[str, str, Path]] = []
+        total_bytes = 0
+        for idx, uploaded in enumerate(files, start=1):
+            ctype = uploaded.content_type or ""
+            fname = uploaded.filename or f"page-{idx}.jpg"
+            if ctype not in config.ALLOWED_TYPES and not fname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                raise HTTPException(
+                    status_code=415,
+                    detail=f"Unsupported file type for page {idx} ({fname}). Use JPG, PNG or WEBP.",
+                )
+            tmp_path = tmp_root / f"page-{idx}"
+            size = 0
+            with tmp_path.open("wb") as out:
+                while chunk := await uploaded.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > config.MAX_FILE_BYTES:
+                        raise HTTPException(status_code=413, detail=f"Page {idx} exceeds the 12 MB per-photo limit.")
+                    total_bytes += len(chunk)
+                    if total_bytes > config.MAX_TOTAL_UPLOAD_BYTES:
+                        raise HTTPException(status_code=413, detail="Total upload exceeds the configured session limit.")
+                    out.write(chunk)
+            if size == 0:
+                raise HTTPException(status_code=400, detail=f"Page {idx} ({fname}) is empty.")
+            prepared.append((fname, ctype or "image/jpeg", tmp_path))
 
-    session_id, was_existing = await run_in_threadpool(
-        pipeline.create_session_with_photos,
-        files=prepared,
-        created_by=user["username"],
-        title=title,
-        idempotency_key=idempotency_key,
-    )
-    prepared.clear()
+        session_id, was_existing = await run_in_threadpool(
+            pipeline.create_session_with_photos,
+            files=prepared,
+            created_by=user["username"],
+            title=title,
+            idempotency_key=idempotency_key,
+        )
     if auto_process and not was_existing:
         return await run_in_threadpool(pipeline.process_session, session_id)
     return await run_in_threadpool(db.get_session_detail, session_id) or {}
@@ -844,8 +880,10 @@ def _save_header(conn, gid, values, username, now):
     conn.execute(f"UPDATE invoice_headers SET {assignments}, updated_at=? WHERE group_id=?", (*updates.values(), now, gid))
     if "supplier_gstin" in updates:
         supplier = pipeline._find_matching_supplier(conn, updates["supplier_gstin"]) or {}
+        cur_tpl = conn.execute("SELECT template_id FROM invoice_groups WHERE id=?", (gid,)).fetchone()[0]
+        next_tpl = supplier.get("default_template_id") or cur_tpl or pipeline._default_template_id(conn)
         conn.execute("UPDATE invoice_groups SET supplier_id=?,template_id=? WHERE id=?",
-                     (supplier.get("id"), supplier.get("default_template_id") or pipeline._default_template_id(conn), gid))
+                     (supplier.get("id"), next_tpl, gid))
     if "supplier_name" in updates or "invoice_number" in updates:
         name = updates.get("supplier_name", header["supplier_name"]) or "Unidentified invoice"
         number = updates.get("invoice_number", header["invoice_number"])
@@ -1081,17 +1119,51 @@ def approve_group_route(
         has_rows = conn.execute("SELECT 1 FROM medicine_items WHERE group_id=?", (group_id,)).fetchone()
         errors = conn.execute("SELECT COUNT(*) FROM validation_issues WHERE group_id=? AND acknowledged=0",
                               (group_id,)).fetchone()[0]
+        learned = None
         if has_rows and not errors:
             conn.execute(
                 "INSERT INTO approval_records (id, group_id, approved_by, status, notes, created_at) VALUES (?, ?, ?, 'approved', ?, ?)",
                 (db.new_id("apr"), group_id, user["username"], payload.notes, now),
             )
             conn.execute("UPDATE invoice_groups SET status = 'approved', updated_at = ? WHERE id = ?", (now, group_id))
+            if payload.remember_supplier:
+                from backend.supplier_memory import learn_from_approval
+                learned = learn_from_approval(conn, group_id, user["username"])
     # Keep newly discovered issues visible even when approval was declined.
     if not has_rows:
         raise HTTPException(409, "Invoice has no medicine rows.")
     if errors:
         raise HTTPException(409, f"Cannot approve: {errors} issue(s) need correction or confirmation against the photo.")
+    detail = db.get_group_detail(group_id) or {}
+    if learned is not None:
+        detail["learned"] = learned
+    return detail
+
+
+@app.post("/api/groups/{group_id}/apply-supplier")
+def apply_supplier_route(
+    group_id: str,
+    payload: ApplySupplierRequest,
+    request: Request,
+    _user: dict[str, str] = Depends(scan_user),
+) -> dict[str, Any]:
+    from backend.supplier_memory import apply_remembered_item_codes
+
+    verify_same_origin(request)
+    with db.get_conn(write=True) as conn:
+        group = pipeline.require_editable(conn, group_id)
+        if group["status"] in ("approved", "exported"):
+            raise HTTPException(409, "Invoice is already approved.")
+        srow = conn.execute("SELECT * FROM suppliers WHERE id = ?", (payload.supplier_id,)).fetchone()
+        if not srow:
+            raise HTTPException(404, "Supplier profile not found.")
+        supplier = db.serialize_supplier(srow)
+        conn.execute(
+            "UPDATE invoice_groups SET supplier_id = ?, template_id = COALESCE(?, template_id), updated_at = ? WHERE id = ?",
+            (supplier["id"], supplier.get("default_template_id"), db.utc_now(), group_id),
+        )
+        apply_remembered_item_codes(conn, supplier, group_id)
+        pipeline._validate_in_conn(conn, group_id)
     return db.get_group_detail(group_id) or {}
 
 
@@ -1517,8 +1589,14 @@ def update_supplier_route(
         current = conn.execute("SELECT * FROM suppliers WHERE id=?", (supplier_id,)).fetchone()
         if not current:
             raise HTTPException(404, "Supplier profile not found.")
-        if current["default_date_format"] != payload.default_date_format or ("product_code_map" in payload.model_fields_set and
-                db.json_loads(current["product_code_map_json"], {}) != payload.product_code_map):
+        new_date_fmt = payload.default_date_format if "default_date_format" in payload.model_fields_set else current["default_date_format"]
+        new_layout_notes = payload.layout_notes if "layout_notes" in payload.model_fields_set else current["layout_notes"]
+        new_default_tpl = payload.default_template_id if "default_template_id" in payload.model_fields_set else current["default_template_id"]
+        if (
+            current["default_date_format"] != new_date_fmt
+            or current["default_template_id"] != new_default_tpl
+            or ("product_code_map" in payload.model_fields_set and db.json_loads(current["product_code_map_json"], {}) != payload.product_code_map)
+        ):
             conn.execute("UPDATE invoice_groups SET status='review' WHERE supplier_id=? AND status IN ('approved','exported')",
                          (supplier_id,))
         res = conn.execute(
@@ -1531,12 +1609,12 @@ def update_supplier_route(
             """,
             (
                 payload.name.strip(),
-                gstin,
-                payload.layout_notes,
-                payload.default_date_format,
+                gstin if "gstin" in payload.model_fields_set else current["gstin"],
+                new_layout_notes,
+                new_date_fmt,
                 db.json_dumps(payload.scheme_rules) if "scheme_rules" in payload.model_fields_set else current["scheme_rules_json"],
                 db.json_dumps(payload.validation_rules) if "validation_rules" in payload.model_fields_set else current["validation_rules_json"],
-                payload.default_template_id,
+                new_default_tpl,
                 db.json_dumps(payload.product_code_map) if "product_code_map" in payload.model_fields_set else current["product_code_map_json"],
                 user["username"],
                 db.utc_now(),
@@ -1556,7 +1634,7 @@ def delete_supplier_route(
     _user: dict[str, str] = Depends(require_user),
 ) -> dict[str, str]:
     verify_same_origin(request)
-    with db.get_conn() as conn:
+    with db.get_conn(write=True) as conn:
         conn.execute("UPDATE invoice_groups SET status='review' WHERE supplier_id=? AND status IN ('approved','exported')",
                      (supplier_id,))
         res = conn.execute("DELETE FROM suppliers WHERE id = ?", (supplier_id,))
@@ -1741,16 +1819,19 @@ def extract_invoice(
         )
     total_pages = len(files)
     total_bytes = 0
+    raw_pages: list[bytes] = []
     for index, uploaded in enumerate(files, 1):
         if uploaded.content_type not in ALLOWED_TYPES:
             raise HTTPException(415, f"Unsupported file type for page {index}. Use JPG, PNG or WEBP.")
-        if not uploaded.size:
+        raw = uploaded.file.read(MAX_FILE_BYTES + 1)
+        if not raw:
             raise HTTPException(400, f"Page {index} is empty.")
-        if uploaded.size > MAX_FILE_BYTES:
+        if len(raw) > MAX_FILE_BYTES:
             raise HTTPException(413, f"Page {index} exceeds the upload limit.")
-        total_bytes += uploaded.size
-    if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
-        raise HTTPException(413, "The invoice exceeds the configured upload limit.")
+        total_bytes += len(raw)
+        if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
+            raise HTTPException(413, "The invoice exceeds the configured upload limit.")
+        raw_pages.append(raw)
 
     def extract_chunk(offset: int):
         end = min(offset + IMAGES_PER_REQUEST, total_pages)
@@ -1758,8 +1839,8 @@ def extract_invoice(
                 f"of a {total_pages}-page purchase invoice. Images are in page order. "
                 "Extract medicine rows visible in these pages only. Include source_page on each row.")
         content = [{"type": "text", "text": text}]
-        for upload in files[offset:end]:
-            encoded, mime = normalize_image(upload.file.read(MAX_FILE_BYTES + 1))
+        for raw in raw_pages[offset:end]:
+            encoded, mime = normalize_image(raw)
             content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
         result, meta = call_json_completion(client, cfg, system_prompt=EXTRACTION_INSTRUCTIONS,
                                             user_content=content, schema_cls=LegacyInvoice,

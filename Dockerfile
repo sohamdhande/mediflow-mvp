@@ -18,4 +18,4 @@ COPY templates ./templates
 COPY frontend ./frontend
 COPY --from=ocr-builder /build/frontend/ocr-dist ./frontend/ocr-dist
 EXPOSE 8000
-CMD ["sh", "-c", "uvicorn backend.app:app --host 0.0.0.0 --port ${PORT:-8000}"]
+CMD ["sh", "-c", "uvicorn backend.app:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*'"]

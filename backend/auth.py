@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import threading
@@ -12,6 +13,9 @@ from collections import defaultdict, deque
 from typing import Any
 
 from fastapi import HTTPException, Request, Response
+
+logger = logging.getLogger(__name__)
+LAST_SEEN_FLUSH_SECONDS = 60.0
 
 SCRYPT_N = 16384
 SCRYPT_R = 8
@@ -111,7 +115,22 @@ def _prune_window(bucket: deque[float], now: float) -> None:
 
 
 def _client_ip(request: Request) -> str:
+    if os.getenv("TRUST_PROXY_HEADERS", "").strip().lower() in ("1", "true", "yes"):
+        forwarded = request.headers.get("x-forwarded-for", "")
+        hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+        if hops:
+            return hops[-1]
     return request.client.host if request.client else "unknown"
+
+
+def _prune_empty_buckets(mapping: dict[Any, deque[float]], now: float) -> None:
+    empty = []
+    for key, bucket in mapping.items():
+        _prune_window(bucket, now)
+        if not bucket:
+            empty.append(key)
+    for key in empty:
+        mapping.pop(key, None)
 
 
 def check_rate_limit(request: Request, username: str) -> None:
@@ -119,10 +138,10 @@ def check_rate_limit(request: Request, username: str) -> None:
     ip = _client_ip(request)
     user_key = (ip, username.strip().lower())
     with _lock:
-        user_bucket = _failures_user_ip[user_key]
-        ip_bucket = _failures_ip[ip]
-        _prune_window(user_bucket, now)
-        _prune_window(ip_bucket, now)
+        _prune_empty_buckets(_failures_user_ip, now)
+        _prune_empty_buckets(_failures_ip, now)
+        user_bucket = _failures_user_ip.get(user_key) or deque()
+        ip_bucket = _failures_ip.get(ip) or deque()
         if len(user_bucket) >= MAX_FAILURES_PER_USER_IP or len(ip_bucket) >= MAX_FAILURES_PER_IP:
             oldest = user_bucket[0] if len(user_bucket) >= MAX_FAILURES_PER_USER_IP else ip_bucket[0]
             retry_after = max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - oldest)))
@@ -138,8 +157,8 @@ def record_login_failure(request: Request, username: str) -> None:
     ip = _client_ip(request)
     user_key = (ip, username.strip().lower())
     with _lock:
-        _prune_window(_failures_user_ip[user_key], now)
-        _prune_window(_failures_ip[ip], now)
+        _prune_empty_buckets(_failures_user_ip, now)
+        _prune_empty_buckets(_failures_ip, now)
         _failures_user_ip[user_key].append(now)
         _failures_ip[ip].append(now)
 
@@ -186,58 +205,68 @@ def _cleanup_expired_sessions(now: float) -> None:
         _sessions.pop(sid, None)
 
 
+def _ensure_auth_table(conn: Any) -> None:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS auth_sessions (
+            sid TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            last_seen REAL NOT NULL,
+            expires_at REAL NOT NULL
+        )"""
+    )
+
+
 def _persist_session(sid: str, data: dict[str, Any]) -> None:
+    now = time.time()
     try:
         from backend import db
-        with db.get_conn() as conn:
+        with db.get_conn(write=True) as conn:
+            _ensure_auth_table(conn)
             conn.execute(
-                """CREATE TABLE IF NOT EXISTS auth_sessions (
-                    sid TEXT PRIMARY KEY,
-                    username TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    last_seen REAL NOT NULL,
-                    expires_at REAL NOT NULL
-                )"""
+                "DELETE FROM auth_sessions WHERE expires_at <= ? OR (? - last_seen) >= ?",
+                (now, now, SESSION_IDLE_TTL),
             )
-            conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ? OR (? - last_seen) >= ?", (data["created_at"], data["created_at"], SESSION_IDLE_TTL))
             conn.execute(
                 "INSERT OR REPLACE INTO auth_sessions (sid, username, name, role, created_at, last_seen, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (sid, data["username"], data["name"], data["role"], data["created_at"], data["last_seen"], data["expires_at"]),
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to persist auth session: %s", type(exc).__name__)
+
+
+def _touch_persisted_session(sid: str, now: float) -> None:
+    try:
+        from backend import db
+        with db.get_conn(write=True) as conn:
+            conn.execute("UPDATE auth_sessions SET last_seen = ? WHERE sid = ?", (now, sid))
+    except Exception as exc:
+        logger.warning("Failed to update auth session last_seen: %s", type(exc).__name__)
 
 
 def _load_persisted_session(sid: str) -> dict[str, Any] | None:
     try:
         from backend import db
         with db.get_conn() as conn:
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS auth_sessions (
-                    sid TEXT PRIMARY KEY,
-                    username TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    last_seen REAL NOT NULL,
-                    expires_at REAL NOT NULL
-                )"""
-            )
-            row = conn.execute("SELECT username, name, role, created_at, last_seen, expires_at FROM auth_sessions WHERE sid = ?", (sid,)).fetchone()
+            row = conn.execute(
+                "SELECT username, name, role, created_at, last_seen, expires_at FROM auth_sessions WHERE sid = ?",
+                (sid,),
+            ).fetchone()
             return dict(row) if row else None
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to load auth session: %s", type(exc).__name__)
         return None
 
 
 def _delete_persisted_session(sid: str) -> None:
     try:
         from backend import db
-        with db.get_conn() as conn:
+        with db.get_conn(write=True) as conn:
             conn.execute("DELETE FROM auth_sessions WHERE sid = ?", (sid,))
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to delete auth session: %s", type(exc).__name__)
 
 
 def create_session(user: dict[str, str]) -> str:
@@ -276,8 +305,14 @@ def get_session(request: Request) -> dict[str, str] | None:
             _sessions.pop(sid, None)
         _delete_persisted_session(sid)
         return None
+    should_flush = False
     with _lock:
+        if now - data.get("_persisted_at", data["created_at"]) >= LAST_SEEN_FLUSH_SECONDS:
+            data["_persisted_at"] = now
+            should_flush = True
         data["last_seen"] = now
+    if should_flush:
+        _touch_persisted_session(sid, now)
     return {
         "username": data["username"],
         "name": data["name"],

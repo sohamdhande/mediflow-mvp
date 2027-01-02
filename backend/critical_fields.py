@@ -13,7 +13,7 @@ from typing import Any
 from PIL import Image, ImageOps
 
 from backend import config
-from backend.ocr_engine import OcrEngine, OcrPageResult
+from backend.ocr.base import OcrEngine, OcrPageResult
 
 GSTIN_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 GSTIN_FORMAT_RE = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")

@@ -957,6 +957,35 @@ function renderSelectedGroup() {
   ].filter(Boolean).join(' · ');
   $('groupStatusTag').textContent = g.status;
   $('groupStatusTag').className = `tag ${statusTagClass(g.status)}`;
+  const sm = g.supplier_memory;
+  const smBadge = $('supplierMemoryBadge');
+  if (smBadge) {
+    if (!sm || sm.status === 'unknown') {
+      smBadge.hidden = true;
+    } else if (sm.status === 'known') {
+      smBadge.hidden = false;
+      smBadge.className = 'tag tag-green';
+      smBadge.textContent = `Known supplier · ${sm.saved_layouts_count} layout${sm.saved_layouts_count === 1 ? '' : 's'}, ${sm.saved_codes_count} code${sm.saved_codes_count === 1 ? '' : 's'}`;
+    } else if (sm.status === 'new') {
+      smBadge.hidden = false;
+      smBadge.className = 'tag tag-amber';
+      smBadge.textContent = 'New supplier · saves on approve';
+    } else if (sm.status === 'suggested') {
+      smBadge.hidden = false;
+      smBadge.className = 'tag tag-amber';
+      smBadge.textContent = 'Possible saved supplier';
+    }
+  }
+  const smBar = $('supplierSuggestionBar');
+  if (smBar) {
+    if (sm && sm.status === 'suggested' && sm.suggestion) {
+      smBar.hidden = false;
+      smBar.innerHTML = `<span>Possible match: <strong>${escapeHtml(sm.suggestion.name)}</strong> (${escapeHtml(sm.suggestion.gstin || 'no GSTIN')}). Use its saved template and item codes?</span><button class="button button-secondary button-sm" data-apply-supplier="${escapeHtml(sm.suggestion.supplier_id)}" type="button">Use saved settings</button>`;
+    } else {
+      smBar.hidden = true;
+      smBar.innerHTML = '';
+    }
+  }
   const itemCount = (g.items || []).length;
   $('itemCountTag').textContent = `${itemCount} item${itemCount === 1 ? '' : 's'}`;
   const openIssues = (g.issues || []).filter((i) => !i.acknowledged);
@@ -1257,18 +1286,26 @@ async function loadSuppliers() {
       $('suppliersList').innerHTML = '<div class="muted small" style="padding:20px">No supplier profiles yet. Add one to auto-assign templates and product codes by GSTIN.</div>';
       return;
     }
-    $('suppliersList').innerHTML = state.suppliers.map((s) => `
+    $('suppliersList').innerHTML = state.suppliers.map((s) => {
+      const codeCount = Object.keys(s.product_code_map || {}).length;
+      const tpl = state.templates.find((t) => t.id === s.default_template_id);
+      const learned = Array.isArray(s.corrections) ? s.corrections.slice(-3).reverse() : [];
+      const learnedHtml = learned.length
+        ? `<details class="sup-learned-details"><summary>What MediFlow learned (${s.corrections.length})</summary><ul>${learned.map((c) => `<li>${escapeHtml(c.invoice_number || c.group_id)}: ${c.layouts_saved || 0} layout(s), ${c.codes_learned || 0} item code(s)${c.template_name ? `, template ${escapeHtml(c.template_name)}` : ''}</li>`).join('')}</ul></details>`
+        : '';
+      return `
       <div class="history-item">
         <div>
           <div class="history-title">${escapeHtml(s.name)} <span class="muted small">${escapeHtml(s.gstin || 'No GSTIN')}</span></div>
-          <div class="muted small">${escapeHtml(s.layout_notes || 'No layout notes')} · ${Object.keys(s.product_code_map || {}).length} code mapping(s)</div>
+          <div class="muted small">${escapeHtml(tpl ? `CSV: ${tpl.name}` : 'Default CSV')} · ${codeCount} item code(s)${s.layout_notes ? ` · ${escapeHtml(s.layout_notes)}` : ''}</div>
+          ${learnedHtml}
         </div>
         <div class="action-btn-group">
           <button class="button button-secondary button-sm" data-edit-supplier="${s.id}" type="button">Edit</button>
           <button class="button button-secondary button-sm danger-text" data-delete-supplier="${s.id}" type="button">Delete</button>
         </div>
-      </div>
-    `).join('');
+      </div>`;
+    }).join('');
   } catch (err) { toast(err.message); }
 }
 
@@ -1799,11 +1836,39 @@ function wireEvents() {
   });
   $('closePreviewModal').addEventListener('click', () => $('previewModal').hidden = true);
   $('closePreviewBtn').addEventListener('click', () => $('previewModal').hidden = true);
+  $('supplierSuggestionBar')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-apply-supplier]');
+    const g = getSelectedGroup();
+    if (!btn || !g) return;
+    btn.disabled = true;
+    try {
+      await apiFetch(`/api/groups/${g.id}/apply-supplier`, {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({supplier_id: btn.dataset.applySupplier}),
+      });
+      await refreshSessionAndGroup(g.id);
+      toast('Saved supplier settings applied.');
+    } catch (err) { toast(err.message); btn.disabled = false; }
+  });
   $('approveGroupBtn').addEventListener('click', async () => {
     const g = getSelectedGroup(); if (!g) return;
+    const remember = $('rememberSupplierChk') ? $('rememberSupplierChk').checked : true;
     try {
-      await apiFetch(`/api/groups/${g.id}/approve`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({notes: 'Operator approved'})});
-      await refreshSessionAndGroup(g.id); toast('Invoice approved for export.');
+      const res = await apiFetch(`/api/groups/${g.id}/approve`, {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({notes: 'Operator approved', remember_supplier: remember}),
+      });
+      await refreshSessionAndGroup(g.id);
+      const l = res.learned;
+      if (l && l.learned) {
+        const parts = [];
+        if (l.layouts_saved) parts.push(`${l.layouts_saved} layout${l.layouts_saved === 1 ? '' : 's'}`);
+        if (l.saved_template_name) parts.push(`CSV "${l.saved_template_name}"`);
+        if (l.codes_learned) parts.push(`${l.codes_learned} item code${l.codes_learned === 1 ? '' : 's'}`);
+        toast(`Approved & remembered ${l.supplier_name}${parts.length ? ` (${parts.join(', ')})` : ''}.`);
+      } else {
+        toast('Invoice approved for export.');
+      }
     } catch (err) {
       await refreshSessionAndGroup(g.id).catch(() => {});
       toast(err.message, 5500);

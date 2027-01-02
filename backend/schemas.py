@@ -388,6 +388,11 @@ class MedicineItemPayload(BaseModel):
 
 class ApproveGroupRequest(BaseModel):
     notes: str | None = None
+    remember_supplier: bool = True
+
+
+class ApplySupplierRequest(BaseModel):
+    supplier_id: str = Field(min_length=1)
 
 
 class SaveTemplateMappingRequest(BaseModel):

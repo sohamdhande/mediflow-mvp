@@ -13,6 +13,14 @@ services:
     envVars:
       - key: MEDIFLOW_TEMPORARY_STORAGE
         value: "false"
+      - key: MEDIFLOW_DATA_DIR
+        value: /app/data
+      - key: EXTRACTION_MODE
+        value: grid
+      - key: RETENTION_DAYS
+        value: "0"
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
       - key: AI_PROVIDER
         value: gemini
       - key: GEMINI_MODEL

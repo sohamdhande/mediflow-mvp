@@ -168,10 +168,13 @@
             </div>
             <div class="review-badges">
               <span class="tag" id="groupStatusTag">review</span>
+              <span class="tag" id="supplierMemoryBadge" hidden>New supplier</span>
               <span class="tag tag-green" id="itemCountTag">0 items</span>
               <span class="tag tag-amber" id="issueCountTag">0 issues</span>
             </div>
           </div>
+
+          <div class="card supplier-suggestion-bar" id="supplierSuggestionBar" hidden></div>
 
           <div class="card batch-strip" id="batchStrip" hidden></div>
 
@@ -251,6 +254,7 @@
               <p id="exportSubText">Exports are blocked until failed batches are retried, open review checks resolved, and the invoice approved.</p>
             </div>
             <div class="export-actions">
+              <label class="remember-supplier-toggle"><input type="checkbox" id="rememberSupplierChk" checked> Remember supplier</label>
               <select id="groupTemplateSelect" aria-label="Invoice template" class="mapping-select export-tpl-select"></select>
               <button class="button button-secondary" id="previewExportBtn" type="button">Preview all rows</button>
               <button class="button button-secondary" id="approveGroupBtn" type="button">✓ Approve</button>
