@@ -562,3 +562,6 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible {o
 .sup-learned-details { margin-top: 6px; font-size: 10px; color: var(--muted); }
 .sup-learned-details summary { cursor: pointer; font-weight: 600; }
 .sup-learned-details ul { margin: 4px 0 0 16px; padding: 0; }
+.vault-card { padding: 14px 18px; margin-bottom: 14px; }
+.vault-card-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.vault-card-row p { margin: 2px 0 0; }

@@ -201,6 +201,12 @@ def init_db() -> None:
             if "format_options_json" not in tpl_cols:
                 conn.execute("ALTER TABLE csv_templates ADD COLUMN format_options_json TEXT")
             conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES ('007_template_format_options', ?)", (utc_now(),))
+        conn.execute("""CREATE TABLE IF NOT EXISTS server_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )""")
+        if not conn.execute("SELECT 1 FROM server_meta WHERE key='vault_id'").fetchone():
+            conn.execute("INSERT OR IGNORE INTO server_meta (key, value) VALUES ('vault_id', ?)", (new_id("vlt"),))
         _seed_default_template(conn)
 
 
@@ -288,7 +294,8 @@ def _seed_default_template(conn: sqlite3.Connection) -> None:
     headers = [h.strip() for h in rows[0]]
     sample_row = rows[1] if len(rows) > 1 else []
     mapping = auto_map_headers(headers, sample_row)
-    now = utc_now()
+    # Fixed epoch lets a customized default template from a phone backup replace a fresh seed.
+    seed_ts = "2000-01-01T00:00:00.000000+00:00"
     conn.execute(
         """
         INSERT INTO csv_templates
@@ -302,8 +309,8 @@ def _seed_default_template(conn: sqlite3.Connection) -> None:
             json_dumps(headers),
             json_dumps(sample_row),
             json_dumps(mapping),
-            now,
-            now,
+            seed_ts,
+            seed_ts,
         ),
     )
 

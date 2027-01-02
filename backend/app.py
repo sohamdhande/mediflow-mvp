@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -16,7 +17,7 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from backend import alerts, config, csv_engine, db, pipeline
+from backend import alerts, config, csv_engine, db, pipeline, sync_vault
 from backend.ai_client import AIExtractionError, call_json_completion, client_scope, ordered_jobs
 from backend.auth import (
     authenticate_user,
@@ -139,7 +140,7 @@ async def security_headers_middleware(request: Request, call_next):
     )
     path = request.url.path
     if (
-        path in ("/", "/login", "/static/app.js")
+        path in ("/", "/login", "/static/app.js", "/static/local-vault.js")
         or path.startswith("/api/")
         or path.startswith("/templates/")
     ):
@@ -189,6 +190,11 @@ def static_icon() -> FileResponse:
 @app.get("/static/app.js")
 def static_app_js(_user: dict[str, str] = Depends(require_user)) -> FileResponse:
     return FileResponse(FRONTEND / "app.js", media_type="application/javascript")
+
+
+@app.get("/static/local-vault.js")
+def static_local_vault_js(_user: dict[str, str] = Depends(require_user)) -> FileResponse:
+    return FileResponse(FRONTEND / "local-vault.js", media_type="application/javascript")
 
 
 @app.get("/static/ocr-dist/{filepath:path}")
@@ -1766,6 +1772,34 @@ def serve_crop_route(crop_id: str, _user: dict[str, str] = Depends(scan_user)) -
 
 
 # --- Database Backup ---
+
+@app.get("/api/sync/status")
+def sync_status_route(user: dict[str, str] = Depends(require_user)) -> dict[str, Any]:
+    return sync_vault.get_status(user)
+
+
+@app.get("/api/sync/export")
+def sync_export_route(user: dict[str, str] = Depends(require_user)) -> dict[str, Any]:
+    return sync_vault.export_snapshot(user)
+
+
+@app.post("/api/sync/restore")
+async def sync_restore_route(request: Request, user: dict[str, str] = Depends(require_user)) -> dict[str, Any]:
+    verify_same_origin(request)
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > sync_vault.MAX_SYNC_BYTES:
+            raise HTTPException(status_code=413, detail="Backup payload exceeds 16 MB limit.")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON backup file.") from exc
+    try:
+        return sync_vault.restore_snapshot(payload, user)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 
 @app.get("/api/backup/db")
 def backup_database_route(_user: dict[str, str] = Depends(require_user)) -> FileResponse:

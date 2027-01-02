@@ -279,6 +279,19 @@
           </div>
           <a class="button button-secondary" hidden data-admin href="/api/backup/db" download="mediflow_backup.db">↓ Backup database</a>
         </div>
+        <div class="card vault-card" id="vaultCard">
+          <div class="vault-card-row">
+            <div>
+              <strong>Saved on this device</strong>
+              <p class="muted small" id="vaultStatusText">Checking device backup… Data only, no bill photos.</p>
+            </div>
+            <div class="action-btn-group">
+              <button class="button button-secondary button-sm" id="vaultExportBtn" type="button">Export backup</button>
+              <button class="button button-secondary button-sm" id="vaultImportBtn" type="button">Import backup</button>
+              <input type="file" id="vaultImportInput" accept=".json,application/json" hidden>
+            </div>
+          </div>
+        </div>
         <div class="card history-card">
           <div id="historyList" class="history-list"></div>
           <div class="history-controls">
@@ -453,6 +466,7 @@
 
   <datalist id="dateFormats"><option value="DD/MM/YYYY"><option value="DD-MM-YYYY"><option value="YYYY-MM-DD"><option value="DD.MM.YYYY"><option value="YYYY/MM/DD"></datalist>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/static/local-vault.js" defer></script>
   <script src="/static/app.js" defer></script>
 </body>
 </html>

@@ -19,6 +19,7 @@ const state = {
   maxTotalBytes: 180 * 1024 * 1024,
   historyOffset: 0,
   historySeq: 0,
+  username: null,
   processing: null,
   uploading: false,
   evidenceSeq: 0,
@@ -145,6 +146,11 @@ async function apiFetch(url, options = {}, timeoutMs = 95000) {
     const error = new Error(detail || text.trim() || `Request failed (HTTP ${res.status}).`);
     error.status = res.status;
     throw error;
+  }
+  const method = String(options.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && state.username && window.MediFlowVault) {
+    const skip = /^\/api\/(sync|auth)\//.test(url) || /\/(preview-export|ocr-results|process)(\?|$)/.test(url);
+    if (!skip) window.MediFlowVault.scheduleSave(state.username, apiFetch, updateVaultStatus);
   }
   return data;
 }
@@ -677,6 +683,9 @@ async function processSavedScan(sid, mode = 'scan', report = '') {
       if (job.status !== 'running') {
         const fresh = await apiFetch(`/api/sessions/${sid}`);
         if (state.session?.id === sid) openSession(fresh);
+        if (state.username && window.MediFlowVault) {
+          window.MediFlowVault.scheduleSave(state.username, apiFetch, updateVaultStatus);
+        }
         if (job.error) throw Error(job.error);
         const summary = fresh.status === 'partial' ? 'Some batches need a retry.' :
           mode === 'group' ? 'Grouping complete.' : 'Processing complete. Check the invoice against the source.';
@@ -1476,6 +1485,7 @@ async function loadCurrentUser() {
   try {
     const data = await apiFetch('/api/auth/me');
     const u = data.user || {};
+    state.username = u.username || null;
     document.querySelectorAll('[data-admin]').forEach(el => {el.hidden = u.role !== 'admin';});
     const label = u.name || u.username || 'MF';
     $('userAvatar').textContent = label.split(/\s+/).filter(Boolean).map((w) => w[0]).join('').slice(0, 2).toUpperCase() || 'MF';
@@ -1788,7 +1798,11 @@ function wireEvents() {
   });
   $('itemRows').addEventListener('click', async (e) => {
     const pbtn = e.target.closest('[data-view-photo]');
-    if (pbtn && pbtn.dataset.viewPhoto) { state.selectedPhotoId = pbtn.dataset.viewPhoto; const g = getSelectedGroup(); if (g) { renderPhotoViewer(g); $('viewerImage').scrollIntoView({block:'center'}); } return; }
+    if (pbtn) {
+      if (!pbtn.dataset.viewPhoto) return toast('No photo saved for this restored bill.');
+      state.selectedPhotoId = pbtn.dataset.viewPhoto; const g = getSelectedGroup(); if (g) { renderPhotoViewer(g); $('viewerImage').scrollIntoView({block:'center'}); }
+      return;
+    }
     const ed = e.target.closest('[data-edit-item]');
     if (ed) return openItemEditor(ed.dataset.editItem);
     const del = e.target.closest('[data-delete-item]');
@@ -1896,6 +1910,9 @@ function wireEvents() {
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
       if (state.selectedGroupId === g.id) $('step4').classList.add('done');
+      if (state.username && window.MediFlowVault) {
+        window.MediFlowVault.scheduleSave(state.username, apiFetch, updateVaultStatus);
+      }
       toast('Export archived. Download started.');
     } catch (err) { toast(err.message, 5500); }
     finally {
@@ -1905,7 +1922,25 @@ function wireEvents() {
     }
   });
 
-  // History
+  // History & device backup
+  $('vaultExportBtn')?.addEventListener('click', async () => {
+    try {
+      await window.MediFlowVault?.exportBackupFile(state.username, apiFetch);
+      toast('Backup file downloaded.');
+    } catch (err) { toast(err.message); }
+  });
+  $('vaultImportBtn')?.addEventListener('click', () => $('vaultImportInput')?.click());
+  $('vaultImportInput')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !window.MediFlowVault) return;
+    try {
+      await window.MediFlowVault.importBackupFile(file, state.username, apiFetch, {
+        onRestored: handleVaultRestored,
+        onStatus: updateVaultStatus,
+      });
+    } catch (err) { toast(err.message); }
+  });
   $('prevHistory').addEventListener('click', () => loadHistory(Math.max(0,state.historyOffset-50)));
   $('nextHistory').addEventListener('click', () => loadHistory(state.historyOffset+50));
   $('historyList').addEventListener('click', async (e) => {
@@ -2057,12 +2092,41 @@ function wireEvents() {
   });
 }
 
+function updateVaultStatus(status) {
+  const el = $('vaultStatusText');
+  if (!el || !status) return;
+  if (status.available === false) {
+    el.textContent = 'Device storage unavailable in this browser. Use Export backup to save a copy.';
+    return;
+  }
+  const c = status.counts || {};
+  const kb = status.sizeBytes ? ` · ${(status.sizeBytes / 1024).toFixed(status.sizeBytes > 10240 ? 0 : 1)} KB` : '';
+  const when = status.savedAt ? ` · Saved ${new Date(status.savedAt).toLocaleString()}` : '';
+  const offline = status.offline ? ' (offline copy)' : '';
+  el.textContent = `${c.suppliers || 0} suppliers · ${c.templates || 0} templates · ${c.layouts || 0} layouts · ${c.groups || 0} invoices${kb}${when}${offline} · No photos`;
+}
+
+async function handleVaultRestored(res) {
+  const r = res?.restored || {};
+  const total = (r.suppliers || 0) + (r.templates || 0) + (r.layouts || 0) + (r.groups || 0);
+  await Promise.allSettled([loadTemplates(), loadSuppliers(), loadLayouts(), loadHistory(0)]);
+  if (total > 0) {
+    toast(`Restored saved data (${r.suppliers || 0} suppliers, ${r.templates || 0} templates, ${r.layouts || 0} layouts, ${r.groups || 0} invoices).`, 5000);
+  }
+}
+
 async function init() {
   wireEvents();
   applyModeUI();
   const ok = await loadCurrentUser();
   if (!ok) return;
   await loadTemplates();
+  if (window.MediFlowVault && state.username) {
+    window.MediFlowVault.syncOnStartup(state.username, apiFetch, {
+      onRestored: handleVaultRestored,
+      onStatus: updateVaultStatus,
+    });
+  }
   checkHealth();
   refreshOcrStatus();
   if (isCameraMode()) {
