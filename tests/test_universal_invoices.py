@@ -10,7 +10,7 @@ from backend.einvoice_qr import discrepancies, parse_payload
 from backend.row_reread import supported_change
 from backend.schemas import TableGridResponse
 from benchmark_golden import grade
-from test_pipeline import FAKE_CFG, FakeAIClient, client, isolated_env, make_jpeg
+from test_pipeline import FAKE_CFG, FakeAIClient, admin_client, client, isolated_env, make_jpeg
 
 
 def sample():
@@ -22,8 +22,8 @@ def sample():
         rows=[["Sample A", "L012", "06.2028", "30041090", "2", "90", "70", "60", "120", "12", "108"]])
 
 
-def scan(grid):
-    sid, _ = pipeline.create_session_with_photos(files=[("page.jpg", "image/jpeg", make_jpeg())], created_by="tester")
+def scan(grid, created_by="admin"):
+    sid, _ = pipeline.create_session_with_photos(files=[("page.jpg", "image/jpeg", make_jpeg())], created_by=created_by)
     result = pipeline.classify_and_group_session(sid, ai_client=FakeAIClient(lambda *_: grid),
                                                 ai_cfg=dict(FAKE_CFG, extraction_mode="grid"), read_items=True)
     return result["groups"][0]
@@ -47,7 +47,7 @@ def test_grid_roundtrip_preserves_blanks_and_column_positions():
         TableGridResponse.model_validate(raw)
 
 
-def test_layout_confirmation_reuses_exact_order_and_blocks_new_headings(client):
+def test_layout_confirmation_reuses_exact_order_and_blocks_new_headings(admin_client):
     raw = sample()
     raw["table_headers"][4] = "Custom Units"
     g = scan(raw)
@@ -55,18 +55,18 @@ def test_layout_confirmation_reuses_exact_order_and_blocks_new_headings(client):
     layout = page["identity"]["layout"]
     assert layout["unresolved"] == [4]
     issue = next(i for i in g["issues"] if i["code"] == "UNMAPPED_COLUMNS")
-    assert client.post(f"/api/issues/{issue['id']}/acknowledge").status_code == 409
+    assert admin_client.post(f"/api/issues/{issue['id']}/acknowledge").status_code == 409
     path = f"/api/groups/{g['id']}/layouts/{page['id']}"
     keys = list(layout["keys"])
     keys[4] = "item_name"
     request = dict(fingerprint=layout["fingerprint"], keys=keys, remember=True, updated_at=g["updated_at"])
-    assert client.put(path, json=request).status_code == 422
+    assert admin_client.put(path, json=request).status_code == 422
     keys[4] = "invoice_quantity"
-    res = client.put(path, json=request)
+    res = admin_client.put(path, json=request)
     assert res.status_code == 200, res.text
     assert res.json()["items"][0]["paid_quantity"] == "2"
     assert not any(i["code"] == "UNMAPPED_COLUMNS" for i in res.json()["issues"])
-    assert client.put(path, json=request).status_code == 409
+    assert admin_client.put(path, json=request).status_code == 409
     grid = TableGridResponse.model_validate(raw)
     assert mapper.layout_for(grid)["confirmed"]
     grid.table_headers.reverse()
@@ -77,7 +77,7 @@ def test_layout_confirmation_reuses_exact_order_and_blocks_new_headings(client):
 
 
 def test_map_cannot_overwrite_manual_changes(client):
-    g = scan(sample())
+    g = scan(sample(), created_by="tester")
     item, = g["items"]
     p, = g["pages"]
     layout = p["identity"]["layout"]
@@ -159,7 +159,7 @@ def test_reread_tracks_source_and_only_applies_corroborated_spelling(client):
     from backend import row_reread
     raw = sample()
     raw["rows"][0][0] = "Sampl A"
-    g = scan(raw)
+    g = scan(raw, created_by="tester")
     item, = g["items"]
     iid, gid = item["id"], g["id"]
     evidence = dict(band=[.3, .4], photo=g["pages"][0]["id"], original=False, disputes={"item_name": "Sample"})
@@ -180,7 +180,7 @@ def test_reread_tracks_source_and_only_applies_corroborated_spelling(client):
     assert result["row_checks"][iid]["applied"] == {"item_name": "Sampl A"}
 
 
-def test_layout_does_not_silently_ignore_newly_populated_columns(client):
+def test_layout_does_not_silently_ignore_newly_populated_columns(admin_client):
     raw = sample()
     raw["table_headers"].append("Other rate")
     raw["rows"][0].append(None)
@@ -188,9 +188,9 @@ def test_layout_does_not_silently_ignore_newly_populated_columns(client):
     page, = g["pages"]
     layout = page["identity"]["layout"]
     assert layout["keys"][-1] == "ignore"
-    client.put(f"/api/groups/{g['id']}/layouts/{page['id']}",
-               json=dict(fingerprint=layout["fingerprint"], keys=layout["keys"],
-                         remember=True, updated_at=g["updated_at"])).raise_for_status()
+    admin_client.put(f"/api/groups/{g['id']}/layouts/{page['id']}",
+                     json=dict(fingerprint=layout["fingerprint"], keys=layout["keys"],
+                               remember=True, updated_at=g["updated_at"])).raise_for_status()
     raw["rows"][0][-1] = "99"
     assert mapper.layout_for(TableGridResponse.model_validate(raw))["unresolved"] == [11]
 
@@ -338,7 +338,7 @@ def test_rate_correction_requires_a_complete_invoice_and_footer():
 
 
 def test_manual_correction_updates_ocr_review_for_that_field_only(client):
-    g = scan(sample())
+    g = scan(sample(), created_by="tester")
     iid, gid = g["items"][0]["id"], g["id"]
     evidence = dict(photo=g["pages"][0]["id"], disputes={"item_name": "Sample B", "batch_number": "B002"})
     with db.get_conn(write=True) as conn:
@@ -388,7 +388,7 @@ def test_explicit_tax_inclusive_cell_requires_exact_amount_and_batch():
     assert _printed_tax_inclusive_value(data,row,product) is None
 
 
-def test_saved_layouts_crud_and_validation(client):
+def test_saved_layouts_crud_and_validation(admin_client):
     from backend import column_mapper
 
     titles = ["Product", "Batch", "Custom Extra"]
@@ -399,7 +399,7 @@ def test_saved_layouts_crud_and_validation(client):
             "INSERT INTO invoice_layouts (gstin, fingerprint, titles, mapping, confirmed_by, updated_at) VALUES (?, ?, ?, ?, 'op', ?)",
             (gstin, fp, db.json_dumps(titles), db.json_dumps(["item_name", "batch_number", "ignore"]), db.utc_now()),
         )
-    listed = client.get("/api/layouts")
+    listed = admin_client.get("/api/layouts")
     assert listed.status_code == 200
     body = listed.json()
     assert len(body["layouts"]) == 1
@@ -407,38 +407,38 @@ def test_saved_layouts_crud_and_validation(client):
     assert "item_name" in body["choices"]
 
     # Reject duplicate mapping or bad fingerprint
-    bad_dup = client.put(f"/api/layouts/{gstin}/{fp}", json={"keys": ["item_name", "item_name", "ignore"]})
+    bad_dup = admin_client.put(f"/api/layouts/{gstin}/{fp}", json={"keys": ["item_name", "item_name", "ignore"]})
     assert bad_dup.status_code == 422
-    bad_fp = client.put(f"/api/layouts/{gstin}/not-a-hash", json={"keys": ["item_name", "batch_number", "ignore"]})
+    bad_fp = admin_client.put(f"/api/layouts/{gstin}/not-a-hash", json={"keys": ["item_name", "batch_number", "ignore"]})
     assert bad_fp.status_code == 400
 
     # Valid update persists
-    upd = client.put(f"/api/layouts/{gstin}/{fp}", json={"keys": ["item_name", "batch_number", "pack"]})
+    upd = admin_client.put(f"/api/layouts/{gstin}/{fp}", json={"keys": ["item_name", "batch_number", "pack"]})
     assert upd.status_code == 200
     assert upd.json()["keys"] == ["item_name", "batch_number", "pack"]
 
     # Delete removes row
-    assert client.delete(f"/api/layouts/{gstin}/{fp}").status_code == 200
-    assert client.get("/api/layouts").json()["layouts"] == []
+    assert admin_client.delete(f"/api/layouts/{gstin}/{fp}").status_code == 200
+    assert admin_client.get("/api/layouts").json()["layouts"] == []
 
 
-def test_template_format_options_and_default_grid_mode(client, monkeypatch):
+def test_template_format_options_and_default_grid_mode(admin_client, monkeypatch):
     from backend import csv_engine
 
     monkeypatch.delenv("EXTRACTION_MODE", raising=False)
-    health = client.get("/api/health").json()
+    health = admin_client.get("/api/health").json()
     assert health["extraction_mode"] == "grid"
     assert health["single_pass"] is True
 
-    tpl = client.get("/api/templates").json()["templates"][0]
+    tpl = admin_client.get("/api/templates").json()["templates"][0]
     assert tpl["format_options"]["derive_line_taxes"] is True
     assert tpl["format_options"]["decimal_mode"] == "preserve"
     assert tpl["format_options"]["disc_percent_mode"] == "preserve"
 
-    bad = client.put(f"/api/templates/{tpl['id']}", json={"mapping": tpl["mapping"], "format_options": {"decimal_mode": "bogus"}})
+    bad = admin_client.put(f"/api/templates/{tpl['id']}", json={"mapping": tpl["mapping"], "format_options": {"decimal_mode": "bogus"}})
     assert bad.status_code == 422
 
-    saved = client.put(
+    saved = admin_client.put(
         f"/api/templates/{tpl['id']}",
         json={
             "name": tpl["name"],

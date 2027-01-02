@@ -22,7 +22,8 @@ from backend.validation import validate_group
 
 TEST_PASSWORD = "Test-Strong-Password!99"
 TEST_USERS_JSON = json.dumps({
-    "tester": {"hash": hash_password(TEST_PASSWORD), "name": "Test Operator", "role": "operator"}
+    "tester": {"hash": hash_password(TEST_PASSWORD), "name": "Test Operator", "role": "operator"},
+    "admin": {"hash": hash_password(TEST_PASSWORD), "name": "Test Admin", "role": "admin"},
 })
 
 
@@ -57,6 +58,14 @@ def isolated_env(tmp_path, monkeypatch):
 def client():
     c = TestClient(app)
     res = c.post("/api/auth/login", json={"username": "tester", "password": TEST_PASSWORD})
+    assert res.status_code == 200
+    return c
+
+
+@pytest.fixture
+def admin_client():
+    c = TestClient(app)
+    res = c.post("/api/auth/login", json={"username": "admin", "password": TEST_PASSWORD})
     assert res.status_code == 200
     return c
 
@@ -520,7 +529,7 @@ def test_ten_page_single_invoice_and_conflicting_gstin_unit():
 
 # --- Excel (.xlsx) template upload & supplier code mapping ---
 
-def test_excel_template_upload_and_supplier_profile(client):
+def test_excel_template_upload_and_supplier_profile(admin_client):
     wb = Workbook()
     ws = wb.active
     ws.append(["Invoice number", "Item_Code", "Item_Name", "Qty", "Net Amount"])
@@ -528,7 +537,7 @@ def test_excel_template_upload_and_supplier_profile(client):
     buf = io.BytesIO()
     wb.save(buf)
 
-    res = client.post(
+    res = admin_client.post(
         "/api/templates/upload",
         files={"file": ("medivision_custom.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
         data={"name": "Custom Excel Template"},
@@ -537,7 +546,7 @@ def test_excel_template_upload_and_supplier_profile(client):
     tpl = res.json()
     assert tpl["headers"] == ["Invoice number", "Item_Code", "Item_Name", "Qty", "Net Amount"]
 
-    sup = client.post(
+    sup = admin_client.post(
         "/api/suppliers",
         json={
             "name": "Akumentis Healthcare Ltd.",
@@ -818,7 +827,7 @@ def test_restart_marks_unfinished_work_retryable():
 def test_backup_contains_committed_wal_entries(client, tmp_path):
     import sqlite3
     from backend import app as app_mod, auth as auth_mod
-    app_mod.app.dependency_overrides[auth_mod.require_user] = lambda: {"username": "admin", "name": "Admin", "role": "admin"}
+    app_mod.app.dependency_overrides[auth_mod.require_admin] = lambda: {"username": "admin", "name": "Admin", "role": "admin"}
     try:
         with db.get_conn() as conn:
             conn.execute("INSERT INTO scan_sessions(id, created_by, created_at, updated_at) VALUES ('recent','t','a','a')")
@@ -826,7 +835,7 @@ def test_backup_contains_committed_wal_entries(client, tmp_path):
             res = client.get("/api/backup/db")
             assert res.status_code == 200
     finally:
-        app_mod.app.dependency_overrides.pop(auth_mod.require_user, None)
+        app_mod.app.dependency_overrides.pop(auth_mod.require_admin, None)
     path = tmp_path / "backup.db"
     path.write_bytes(res.content)
     with sqlite3.connect(path) as snapshot:
@@ -895,16 +904,16 @@ def test_existing_database_migrates_once_and_indexes_old_invoice(tmp_path, monke
     assert len(db.list_sessions()) == 2
 
 
-def test_bad_template_and_duplicate_supplier_are_client_errors(client):
-    bad = client.post("/api/templates/upload", files={"file": ("invalid.xlsx", b"invalid")})
+def test_bad_template_and_duplicate_supplier_are_client_errors(admin_client):
+    bad = admin_client.post("/api/templates/upload", files={"file": ("invalid.xlsx", b"invalid")})
     assert bad.status_code == 400
-    assert client.post("/api/suppliers", json={"name": "   "}).status_code == 400
-    assert client.post("/api/suppliers", json={"name": "A", "default_template_id": "missing"}).status_code == 404
+    assert admin_client.post("/api/suppliers", json={"name": "   "}).status_code == 400
+    assert admin_client.post("/api/suppliers", json={"name": "A", "default_template_id": "missing"}).status_code == 404
     details = {"name": "Test", "gstin": "27AAACM9401C1ZV", "product_code_map": {"med": "0001"}}
-    first = client.post("/api/suppliers", json=details)
+    first = admin_client.post("/api/suppliers", json=details)
     assert first.status_code == 200
-    assert client.post("/api/suppliers", json=details).status_code == 409
-    changed = client.put(f"/api/suppliers/{first.json()['id']}", json={"name": "new", "gstin": details["gstin"]})
+    assert admin_client.post("/api/suppliers", json=details).status_code == 409
+    changed = admin_client.put(f"/api/suppliers/{first.json()['id']}", json={"name": "new", "gstin": details["gstin"]})
     assert changed.json()["product_code_map"] == {"med": "0001"}
 
 

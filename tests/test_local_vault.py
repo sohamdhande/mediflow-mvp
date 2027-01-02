@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from backend import app as api_app
 from backend import config, db, sync_vault
 from backend.auth import hash_password, reset_auth_state_for_tests
-from test_pipeline import TEST_PASSWORD, client, isolated_env
+from test_pipeline import TEST_PASSWORD, admin_client, client, isolated_env
 
 
 def _seed_rich_state(c: TestClient) -> tuple[str, str, str]:
@@ -39,10 +39,10 @@ def _seed_rich_state(c: TestClient) -> tuple[str, str, str]:
     with db.get_conn(write=True) as conn:
         conn.execute(
             "INSERT INTO invoice_layouts (gstin, fingerprint, titles, mapping, confirmed_by, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            ("27AAACM4100C1Z9", "fp_1", '["Description","Qty"]', '{"0":"item_name","1":"paid_quantity"}', "tester", now),
+            ("27AAACM4100C1Z9", "fp_1", '["Description","Qty"]', '["item_name","paid_quantity"]', "admin", now),
         )
         conn.execute(
-            "INSERT INTO scan_sessions (id, created_by, status, title, idempotency_key, photo_count, created_at, updated_at) VALUES ('ses_v1', 'tester', 'completed', 'Session 1', 'idem_1', 2, ?, ?)",
+            "INSERT INTO scan_sessions (id, created_by, status, title, idempotency_key, photo_count, created_at, updated_at) VALUES ('ses_v1', 'admin', 'completed', 'Session 1', 'idem_1', 2, ?, ?)",
             (now, now),
         )
         conn.execute(
@@ -50,11 +50,11 @@ def _seed_rich_state(c: TestClient) -> tuple[str, str, str]:
             (sup["id"], tpl["id"], now, now),
         )
         conn.execute(
-            "INSERT INTO invoice_headers (group_id, supplier_name, supplier_gstin, buyer_name, invoice_number, invoice_date, invoice_total, invoice_key, updated_at) VALUES ('grp_v1', 'Macleods Pharma', '27AAACM4100C1Z9', 'Saraswati Medical', '261402128415', '29/12/2026', '2053.08', ?, ?)",
-            (db.invoice_key("27AAACM4100C1Z9", "261402128415"), now),
+            "INSERT INTO invoice_headers (group_id, supplier_name, supplier_gstin, buyer_name, invoice_number, invoice_date, taxable_total, invoice_total, invoice_key, updated_at) VALUES ('grp_v1', 'Macleods Pharma', '27AACCH1407M1ZN', 'Saraswati Medical', '261402128415', '29/12/2026', '2053.08', '2053.08', ?, ?)",
+            (db.invoice_key("27AACCH1407M1ZN", "261402128415"), now),
         )
         conn.execute(
-            "INSERT INTO medicine_items (id, group_id, source_page, row_number, item_order, material_code, item_name, batch_number, expiry_date, paid_quantity, net_amount, row_status, updated_at) VALUES ('itm_v1', 'grp_v1', 1, 1, 1, 'FG000258', 'ACCUZON PLUS', 'CSDP26115', '08/2028', '60', '2053.08', 'verified', ?)",
+            "INSERT INTO medicine_items (id, group_id, source_page, row_number, item_order, material_code, item_name, batch_number, expiry_date, paid_quantity, ptr, billing_rate, taxable_value, net_amount, row_status, updated_at) VALUES ('itm_v1', 'grp_v1', 1, 1, 1, 'FG000258', 'ACCUZON PLUS', 'CSDP26115', '08/2028', '60', '34.22', '34.22', '2053.08', '2053.08', 'verified', ?)",
             (now,),
         )
         conn.execute(
@@ -62,17 +62,17 @@ def _seed_rich_state(c: TestClient) -> tuple[str, str, str]:
             (now,),
         )
         conn.execute(
-            "INSERT INTO approval_records (id, group_id, approved_by, status, created_at) VALUES ('apr_v1', 'grp_v1', 'tester', 'approved', ?)",
+            "INSERT INTO approval_records (id, group_id, approved_by, status, created_at) VALUES ('apr_v1', 'grp_v1', 'admin', 'approved', ?)",
             (now,),
         )
     return tpl["id"], sup["id"], "grp_v1"
 
 
-def test_export_wipe_restore_and_csv_export_without_photos(client, tmp_path, monkeypatch):
-    tpl_id, sup_id, gid = _seed_rich_state(client)
+def test_export_wipe_restore_and_csv_export_without_photos(admin_client, tmp_path, monkeypatch):
+    tpl_id, sup_id, gid = _seed_rich_state(admin_client)
 
-    status1 = client.get("/api/sync/status").json()
-    snap = client.get("/api/sync/export").json()
+    status1 = admin_client.get("/api/sync/status").json()
+    snap = admin_client.get("/api/sync/export").json()
     assert snap["schema_version"] == 1
     assert snap["items"][0]["source_photo_id"] is None
     assert snap["items"][0]["batch_id"] is None
@@ -84,53 +84,53 @@ def test_export_wipe_restore_and_csv_export_without_photos(client, tmp_path, mon
     monkeypatch.setattr(config, "DB_PATH", fresh_db)
     db.init_db()
 
-    status2 = client.get("/api/sync/status").json()
+    status2 = admin_client.get("/api/sync/status").json()
     assert status2["vault_id"] != status1["vault_id"]
     assert status2["counts"]["suppliers"] == 0
     assert status2["counts"]["groups"] == 0
 
-    res = client.post("/api/sync/restore", json=snap)
+    res = admin_client.post("/api/sync/restore", json=snap)
     assert res.status_code == 200, res.text
     assert res.json()["restored"]["suppliers"] == 1
     assert res.json()["restored"]["groups"] == 1
     assert res.json()["restored"]["items"] == 1
 
     # Customized default template must beat freshly seeded default epoch.
-    tpls = {t["id"]: t for t in client.get("/api/templates").json()["templates"]}
+    tpls = {t["id"]: t for t in admin_client.get("/api/templates").json()["templates"]}
     assert tpls["tpl_mankind_default"]["name"] == "Mankind · Customized"
     assert tpl_id in tpls
 
     # Supplier memory and layout returned intact.
-    sups = client.get("/api/suppliers").json()["suppliers"]
+    sups = admin_client.get("/api/suppliers").json()["suppliers"]
     assert sups[0]["id"] == sup_id
     assert sups[0]["product_code_map"] == {"accuzon plus": "FG000258"}
-    assert len(client.get("/api/layouts").json()["layouts"]) == 1
+    assert len(admin_client.get("/api/layouts").json()["layouts"]) == 1
 
     # Restored approved invoice can be inspected AND exported to CSV with zero photos/batches.
-    detail = client.get(f"/api/groups/{gid}").json()
+    detail = admin_client.get(f"/api/groups/{gid}").json()
     assert detail["pages"] == []
     assert detail["batches"] == []
     assert detail["issues"][0]["acknowledged"] is True
-    exp = client.post(f"/api/groups/{gid}/export?format=csv")
+    exp = admin_client.post(f"/api/groups/{gid}/export?format=csv")
     assert exp.status_code == 200, exp.text
     assert "261402128415" in exp.text
     assert "ACCUZON PLUS" in exp.text
     assert "2053.08" in exp.text
 
 
-def test_restore_keeps_newer_server_data_and_remaps_gstin_conflict(client):
-    sup = client.post(
+def test_restore_keeps_newer_server_data_and_remaps_gstin_conflict(admin_client):
+    sup = admin_client.post(
         "/api/suppliers",
         json={"name": "Original Name", "gstin": "27AAACM4100C1Z9"},
     ).json()
-    old_snap = client.get("/api/sync/export").json()
+    old_snap = admin_client.get("/api/sync/export").json()
 
-    client.put(f"/api/suppliers/{sup['id']}", json={"name": "Newer Name", "gstin": "27AAACM4100C1Z9"})
+    admin_client.put(f"/api/suppliers/{sup['id']}", json={"name": "Newer Name", "gstin": "27AAACM4100C1Z9"})
 
     # Stale snapshot must NOT revert Newer Name.
-    res = client.post("/api/sync/restore", json=old_snap)
+    res = admin_client.post("/api/sync/restore", json=old_snap)
     assert res.status_code == 200
-    assert client.get("/api/suppliers").json()["suppliers"][0]["name"] == "Newer Name"
+    assert admin_client.get("/api/suppliers").json()["suppliers"][0]["name"] == "Newer Name"
 
     # Same GSTIN under a different supplier id must not fail UNIQUE constraint.
     dup_snap = json.loads(json.dumps(old_snap))
@@ -151,9 +151,9 @@ def test_restore_keeps_newer_server_data_and_remaps_gstin_conflict(client):
         "created_at": db.utc_now(),
         "updated_at": db.utc_now(),
     })
-    res2 = client.post("/api/sync/restore", json=dup_snap)
+    res2 = admin_client.post("/api/sync/restore", json=dup_snap)
     assert res2.status_code == 200, res2.text
-    linked = next(t for t in client.get("/api/templates").json()["templates"] if t["id"] == "tpl_linked")
+    linked = next(t for t in admin_client.get("/api/templates").json()["templates"] if t["id"] == "tpl_linked")
     assert linked["supplier_id"] == sup["id"]
 
 

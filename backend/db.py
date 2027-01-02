@@ -70,7 +70,6 @@ def get_conn(*, write: bool = False) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False, factory=_Connection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA journal_mode = WAL;")
     try:
         if write:
             conn.execute("BEGIN IMMEDIATE")
@@ -90,6 +89,7 @@ def init_db() -> None:
     config.ensure_data_dirs()
     migration_file = config.MIGRATIONS_DIR / "001_initial.sql"
     with get_conn() as conn:
+        conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
         )
@@ -186,10 +186,14 @@ def init_db() -> None:
             username TEXT NOT NULL,
             name TEXT NOT NULL,
             role TEXT NOT NULL,
+            pw_fp TEXT,
             created_at REAL NOT NULL,
             last_seen REAL NOT NULL,
             expires_at REAL NOT NULL
         )""")
+        auth_cols = {r["name"] for r in conn.execute("PRAGMA table_info(auth_sessions)").fetchall()}
+        if "pw_fp" not in auth_cols:
+            conn.execute("ALTER TABLE auth_sessions ADD COLUMN pw_fp TEXT")
         if "005_invoice_layouts" not in applied:
             conn.execute((config.MIGRATIONS_DIR / "005_invoice_layouts.sql").read_text(encoding="utf-8"))
             conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES ('005_invoice_layouts', ?)", (utc_now(),))

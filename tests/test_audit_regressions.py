@@ -128,7 +128,13 @@ def test_scan_is_saved_before_background_job_and_uses_single_pass(client, monkey
     assert fake.calls == 1
 
 
-def test_owner_history_pagination_and_admin(client):
+def test_owner_history_pagination_and_admin(client, monkeypatch):
+    import json, os
+    from test_pipeline import TEST_PASSWORD
+    users_dict = json.loads(os.environ["AUTH_USERS_JSON"])
+    users_dict["other"] = {"hash": auth.hash_password(TEST_PASSWORD), "name": "Other", "role": "operator"}
+    users = json.dumps(users_dict)
+    monkeypatch.setenv("AUTH_USERS_JSON", users)
     group = _conflict(client)
     _upload()
     first = client.get("/api/sessions?limit=1").json()
@@ -137,6 +143,9 @@ def test_owner_history_pagination_and_admin(client):
     assert first["sessions"][0]["id"] != second["sessions"][0]["id"]
     other = TestClient(app)
     def login(role):
+        updated = json.loads(users)
+        updated["other"]["role"] = role
+        monkeypatch.setenv("AUTH_USERS_JSON", json.dumps(updated))
         other.cookies.set(auth.SESSION_COOKIE_NAME, auth.create_session(dict(username="other", role=role, name="Other")))
     login("operator")
     assert not other.get("/api/sessions").json()["sessions"]
@@ -249,7 +258,8 @@ def test_old_disagreement_requires_review_after_restart_and_restore(client, monk
         conn.execute("UPDATE invoice_groups SET status='approved' WHERE id=?", (gid,))
         conn.execute("UPDATE critical_field_evidence SET confirmed=1 WHERE group_id=? AND field_name='invoice_number'", (gid,))
     admin = TestClient(app)
-    admin.cookies.set(auth.SESSION_COOKIE_NAME, auth.create_session(dict(username="admin", role="admin", name="Admin")))
+    from test_pipeline import TEST_PASSWORD
+    assert admin.post("/api/auth/login", json={"username": "admin", "password": TEST_PASSWORD}).status_code == 200
     backup = admin.get("/api/backup/db")
     assert backup.status_code == 200
     restored = tmp_path / "restored.db"

@@ -20,6 +20,7 @@ const state = {
   historyOffset: 0,
   historySeq: 0,
   username: null,
+  isAdmin: false,
   processing: null,
   uploading: false,
   evidenceSeq: 0,
@@ -941,7 +942,7 @@ function renderInvoiceLayouts(g) {
         <p class="muted small">Match each heading to a field using the first product as a sample. Changes apply to this page.</p>
         ${layout.section_totals?.length ? '<p>' + layout.section_totals.length + ' section subtotals excluded after matching quantities and amounts.</p>' : ''}
         ${selectors}
-        <label class="layout-consent"><input type="checkbox" name="remember"> Remember for this GSTIN and identical headings on future scans</label>
+        <label class="layout-consent"${state.isAdmin ? '' : ' hidden'}><input type="checkbox" name="remember"> Remember for this GSTIN and identical headings on future scans</label>
         <button class="button button-secondary" type="submit">Apply columns</button>
       </form></details>`;
   }
@@ -1082,6 +1083,15 @@ function renderSelectedGroup() {
   // Template dropdown for this group
   const tplSelect = $('groupTemplateSelect');
   tplSelect.innerHTML = state.templates.map((t) => `<option value="${t.id}" ${t.id === g.template_id ? 'selected' : ''}>${escapeHtml(t.name)}</option>`).join('');
+  if (state.defaultFormatGroupId !== g.id) {
+    const activeTpl = state.templates.find((t) => t.id === g.template_id);
+    const isMediVision = Boolean(activeTpl && (activeTpl.id === 'tpl_mankind_default' || /medivision/i.test(activeTpl.name || '')));
+    if ($('exportFormat')) {
+      $('exportFormat').value = isMediVision ? 'import' : 'csv';
+      $('exportBtn').textContent = $('exportFormat').value === 'xlsx' ? 'Download Excel ↓' : 'Download CSV ↓';
+    }
+    state.defaultFormatGroupId = g.id;
+  }
 
   $('archiveLinks').innerHTML = (g.exports || []).map(ex =>
     `<a href="/api/exports/${ex.id}/download" download>${escapeHtml(ex.filename)} · ${escapeHtml(ex.created_at)}</a>`).join('');
@@ -1310,8 +1320,7 @@ async function loadSuppliers() {
           ${learnedHtml}
         </div>
         <div class="action-btn-group">
-          <button class="button button-secondary button-sm" data-edit-supplier="${s.id}" type="button">Edit</button>
-          <button class="button button-secondary button-sm danger-text" data-delete-supplier="${s.id}" type="button">Delete</button>
+          ${state.isAdmin ? `<button class="button button-secondary button-sm" data-edit-supplier="${s.id}" type="button">Edit</button><button class="button button-secondary button-sm danger-text" data-delete-supplier="${s.id}" type="button">Delete</button>` : '<span class="muted small">Admin manages</span>'}
         </div>
       </div>`;
     }).join('');
@@ -1335,7 +1344,7 @@ async function loadLayouts() {
       const rows = (lay.titles || []).map((col, ci) => {
         const cur = (lay.keys || [])[ci] || 'ignore';
         const opts = choices.map((ch) => `<option value="${escapeHtml(ch)}" ${ch === cur ? 'selected' : ''}>${escapeHtml(ch)}</option>`).join('');
-        return `<div class="layout-col-row"><span>${escapeHtml(col)}</span><select data-layout-col="${ci}">${opts}</select></div>`;
+        return `<div class="layout-col-row"><span>${escapeHtml(col)}</span><select data-layout-col="${ci}"${state.isAdmin ? '' : ' disabled'}>${opts}</select></div>`;
       }).join('');
       return `
         <form class="saved-layout-card" data-saved-layout-idx="${idx}">
@@ -1345,8 +1354,7 @@ async function loadLayouts() {
               <div class="muted small">${(lay.titles || []).length} columns · Saved by ${escapeHtml(lay.confirmed_by || 'operator')}</div>
             </div>
             <div class="action-btn-group">
-              <button class="button button-primary button-sm" type="submit">Save</button>
-              <button class="button button-secondary button-sm danger-text" data-delete-layout="${idx}" type="button">Delete</button>
+              ${state.isAdmin ? `<button class="button button-primary button-sm" type="submit">Save</button><button class="button button-secondary button-sm danger-text" data-delete-layout="${idx}" type="button">Delete</button>` : '<span class="muted small">Read only</span>'}
             </div>
           </div>
           <div class="saved-layout-grid">${rows}</div>
@@ -1453,7 +1461,8 @@ function renderTemplatesView() {
     const selected = tpl.mapping[header] || 'blank';
     const fixed = tpl.mapping[`${header}__fixed`] || '';
     const opts = FIELDS.map(([val, lbl]) => `<option value="${val}" ${selected === val ? 'selected' : ''}>${escapeHtml(lbl)}</option>`).join('');
-    return `<tr><td>${escapeHtml(header)}</td><td><select class="mapping-select" data-map-header="${idx}">${opts}</select></td><td><input data-fixed-header="${idx}" value="${escapeHtml(fixed)}" placeholder="Fixed value" ${selected === 'constant.value' ? '' : 'disabled'}></td></tr>`;
+    const dis = state.isAdmin ? '' : ' disabled';
+    return `<tr><td>${escapeHtml(header)}</td><td><select class="mapping-select" data-map-header="${idx}"${dis}>${opts}</select></td><td><input data-fixed-header="${idx}" value="${escapeHtml(fixed)}" placeholder="Fixed value" ${selected === 'constant.value' && state.isAdmin ? '' : 'disabled'}></td></tr>`;
   }).join('');
 }
 
@@ -1486,7 +1495,8 @@ async function loadCurrentUser() {
     const data = await apiFetch('/api/auth/me');
     const u = data.user || {};
     state.username = u.username || null;
-    document.querySelectorAll('[data-admin]').forEach(el => {el.hidden = u.role !== 'admin';});
+    state.isAdmin = u.role === 'admin';
+    document.querySelectorAll('[data-admin]').forEach(el => {el.hidden = !state.isAdmin;});
     const label = u.name || u.username || 'MF';
     $('userAvatar').textContent = label.split(/\s+/).filter(Boolean).map((w) => w[0]).join('').slice(0, 2).toUpperCase() || 'MF';
     $('userAvatar').title = `${label} (${u.role || 'operator'})`;
@@ -1527,7 +1537,12 @@ async function checkHealth() {
 function wireEvents() {
   document.querySelectorAll('.nav-item, .mobile-nav-item[data-view]').forEach((b) => b.addEventListener('click', () => navigate(b.dataset.view)));
   $('mobileMenu').addEventListener('click', () => $('sidebar').classList.toggle('open'));
-  $('logoutBtn').addEventListener('click', async () => { await fetch('/api/auth/logout', {method: 'POST'}); window.location.replace('/login'); });
+  $('logoutBtn').addEventListener('click', async () => {
+    const currentUser = state.username;
+    await fetch('/api/auth/logout', {method: 'POST'});
+    await window.MediFlowVault?.clearUser?.(currentUser).catch(() => {});
+    window.location.replace('/login');
+  });
 
   // Upload & camera — use native OS Camera app for razor-sharp 12MP+ invoice clarity on mobile!
   $('cameraBtn').addEventListener('click', () => isCameraMode() ? openNativeCamera() : openCameraViewfinder());
@@ -1826,6 +1841,7 @@ function wireEvents() {
     select.disabled = true;
     try {
       await apiFetch(`/api/groups/${g.id}/template?template_id=${encodeURIComponent(select.value)}`, {method:'PATCH'});
+      state.defaultFormatGroupId = null;
       await refreshSessionAndGroup();
     } catch (err) {
       if (state.selectedGroupId === g.id) select.value = g.template_id;
@@ -2099,6 +2115,10 @@ function updateVaultStatus(status) {
     el.textContent = 'Device storage unavailable in this browser. Use Export backup to save a copy.';
     return;
   }
+  if (status.error) {
+    el.textContent = status.error;
+    return;
+  }
   const c = status.counts || {};
   const kb = status.sizeBytes ? ` · ${(status.sizeBytes / 1024).toFixed(status.sizeBytes > 10240 ? 0 : 1)} KB` : '';
   const when = status.savedAt ? ` · Saved ${new Date(status.savedAt).toLocaleString()}` : '';
@@ -2111,7 +2131,10 @@ async function handleVaultRestored(res) {
   const total = (r.suppliers || 0) + (r.templates || 0) + (r.layouts || 0) + (r.groups || 0);
   await Promise.allSettled([loadTemplates(), loadSuppliers(), loadLayouts(), loadHistory(0)]);
   if (total > 0) {
-    toast(`Restored saved data (${r.suppliers || 0} suppliers, ${r.templates || 0} templates, ${r.layouts || 0} layouts, ${r.groups || 0} invoices).`, 5000);
+    const skipped = res?.skipped_shared ? ` (${res.skipped_shared} shared item(s) skipped — admin only).` : '.';
+    toast(`Restored saved data (${r.suppliers || 0} suppliers, ${r.templates || 0} templates, ${r.layouts || 0} layouts, ${r.groups || 0} invoices)${skipped}`, 5000);
+  } else if (res?.skipped_shared) {
+    toast(`${res.skipped_shared} shared item(s) skipped — ask an admin to restore suppliers/templates/layouts.`, 5000);
   }
 }
 

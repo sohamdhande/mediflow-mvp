@@ -8,7 +8,7 @@ from starlette.requests import Request
 
 from backend import app as api_app
 from backend import auth, db, einvoice_qr, supplier_memory
-from test_pipeline import client, isolated_env, make_jpeg
+from test_pipeline import admin_client, client, isolated_env, make_jpeg
 
 
 def _make_req(headers: dict[str, str], client_host: str = "10.0.0.1") -> Request:
@@ -56,13 +56,13 @@ def test_qr_total_negative_round_off_sign_matches():
     assert len(diffs) == 1 and diffs[0][0] == "invoice_total"
 
 
-def test_partial_supplier_update_preserves_omitted_fields_and_gstin_keeps_template(client):
-    tpl = client.post(
+def test_partial_supplier_update_preserves_omitted_fields_and_gstin_keeps_template(admin_client):
+    tpl = admin_client.post(
         "/api/templates/upload",
         files={"file": ("custom.csv", b"Invoice number,Item_Name\n", "text/csv")},
         data={"name": "Custom Tpl"},
     ).json()
-    sup = client.post(
+    sup = admin_client.post(
         "/api/suppliers",
         json={
             "name": "HBC Lifesciences",
@@ -75,20 +75,20 @@ def test_partial_supplier_update_preserves_omitted_fields_and_gstin_keeps_templa
     ).json()
 
     # Partial update with only name must NOT wipe omitted fields.
-    upd = client.put(f"/api/suppliers/{sup['id']}", json={"name": "HBC Lifesciences Pvt. Ltd."}).json()
+    upd = admin_client.put(f"/api/suppliers/{sup['id']}", json={"name": "HBC Lifesciences Pvt. Ltd."}).json()
     assert upd["layout_notes"] == "Keep this note"
     assert upd["default_date_format"] == "DD/MM/YYYY"
     assert upd["default_template_id"] == tpl["id"]
     assert upd["product_code_map"] == {"med a": "CODE-1"}
 
     # Editing supplier_gstin on an invoice with a chosen custom template preserves that template when new supplier has no default.
-    other = client.post("/api/suppliers", json={"name": "No Default Tpl Co", "gstin": "27AAACM4100C1Z9"}).json()
+    other = admin_client.post("/api/suppliers", json={"name": "No Default Tpl Co", "gstin": "27AAACM4100C1Z9"}).json()
     now = db.utc_now()
     with db.get_conn(write=True) as conn:
-        conn.execute("INSERT INTO scan_sessions (id, created_by, status, created_at, updated_at) VALUES ('ses_t', 'tester', 'completed', ?, ?)", (now, now))
+        conn.execute("INSERT INTO scan_sessions (id, created_by, status, created_at, updated_at) VALUES ('ses_t', 'admin', 'completed', ?, ?)", (now, now))
         conn.execute("INSERT INTO invoice_groups (id, session_id, label, status, template_id, is_non_invoice, created_at, updated_at) VALUES ('grp_t', 'ses_t', 'G', 'review', ?, 0, ?, ?)", (tpl["id"], now, now))
         conn.execute("INSERT INTO invoice_headers (group_id, supplier_name, supplier_gstin, updated_at) VALUES ('grp_t', 'Old', '27AACCH1407M1ZN', ?)", (now,))
-    patched = client.patch("/api/groups/grp_t/header", json={"supplier_gstin": other["gstin"]}).json()
+    patched = admin_client.patch("/api/groups/grp_t/header", json={"supplier_gstin": other["gstin"]}).json()
     assert patched["supplier_id"] == other["id"]
     assert patched["template_id"] == tpl["id"]
 
@@ -153,20 +153,22 @@ def test_backup_allows_admin_and_auth_session_survives_restart(isolated_env, mon
     assert auth.get_session(req)["username"] == "admin"
 
     # Throttle skips DB write before LAST_SEEN_FLUSH_SECONDS, then flushes once elapsed.
+    sid_hash = auth._hash_sid(sid)
     with db.get_conn() as conn:
-        before = conn.execute("SELECT last_seen FROM auth_sessions WHERE sid = ?", (sid,)).fetchone()["last_seen"]
+        assert conn.execute("SELECT sid FROM auth_sessions WHERE sid = ?", (sid,)).fetchone() is None
+        before = conn.execute("SELECT last_seen FROM auth_sessions WHERE sid = ?", (sid_hash,)).fetchone()["last_seen"]
     with auth._lock:
-        auth._sessions[sid]["_persisted_at"] = time.time() - auth.LAST_SEEN_FLUSH_SECONDS - 5
+        auth._sessions[sid_hash]["_persisted_at"] = time.time() - auth.LAST_SEEN_FLUSH_SECONDS - 5
     assert auth.get_session(req)["username"] == "admin"
     with db.get_conn() as conn:
-        after = conn.execute("SELECT last_seen FROM auth_sessions WHERE sid = ?", (sid,)).fetchone()["last_seen"]
+        after = conn.execute("SELECT last_seen FROM auth_sessions WHERE sid = ?", (sid_hash,)).fetchone()["last_seen"]
     assert after > before
 
     # Idle-expired session is evicted from both memory and DB.
     auth._sessions.clear()
     stale = time.time() - auth.SESSION_IDLE_TTL - 5
     with db.get_conn(write=True) as conn:
-        conn.execute("UPDATE auth_sessions SET last_seen = ? WHERE sid = ?", (stale, sid))
+        conn.execute("UPDATE auth_sessions SET last_seen = ? WHERE sid = ?", (stale, sid_hash))
     assert auth.get_session(req) is None
     with db.get_conn() as conn:
-        assert conn.execute("SELECT 1 FROM auth_sessions WHERE sid = ?", (sid,)).fetchone() is None
+        assert conn.execute("SELECT 1 FROM auth_sessions WHERE sid = ?", (sid_hash,)).fetchone() is None

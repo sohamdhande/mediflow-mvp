@@ -28,7 +28,7 @@
       <div class="sidebar-bottom">
         <div class="side-note"><span class="dot"></span><span>Invoices, photos & exports are persisted locally in SQLite.</span></div>
         <a class="text-button backup-link" hidden data-admin href="/api/backup/db" download="mediflow_backup.db">↓ Download DB backup</a>
-        <div class="version">MediFlow · v0.2</div>
+        <div class="version">MediFlow · v0.6.0</div>
       </div>
     </aside>
 
@@ -254,7 +254,7 @@
               <p id="exportSubText">Exports are blocked until failed batches are retried, open review checks resolved, and the invoice approved.</p>
             </div>
             <div class="export-actions">
-              <label class="remember-supplier-toggle"><input type="checkbox" id="rememberSupplierChk" checked> Remember supplier</label>
+              <label class="remember-supplier-toggle" hidden data-admin><input type="checkbox" id="rememberSupplierChk" checked> Remember supplier</label>
               <select id="groupTemplateSelect" aria-label="Invoice template" class="mapping-select export-tpl-select"></select>
               <button class="button button-secondary" id="previewExportBtn" type="button">Preview all rows</button>
               <button class="button button-secondary" id="approveGroupBtn" type="button">✓ Approve</button>
@@ -310,7 +310,7 @@
             <h1>Saved suppliers</h1>
             <p>Save a supplier once so MediFlow recognizes their bills and exports the right CSV format automatically.</p>
           </div>
-          <button class="button button-primary" id="newSupplierBtn" type="button">＋ Add supplier</button>
+          <button class="button button-primary" id="newSupplierBtn" type="button" hidden data-admin>＋ Add supplier</button>
         </div>
         <div class="card suppliers-card">
           <div id="suppliersList" class="suppliers-list"></div>
@@ -338,7 +338,7 @@
         <div class="template-grid">
           <div class="card">
             <h2>Upload new template</h2>
-            <label class="template-upload" for="templateInput"><span class="upload-icon">＋</span><strong>Upload CSV or Excel (.xlsx)</strong><small>UTF-8 CSV or XLSX workbook</small></label>
+            <label class="template-upload" for="templateInput" hidden data-admin><span class="upload-icon">＋</span><strong>Upload CSV or Excel (.xlsx)</strong><small>UTF-8 CSV or XLSX workbook</small></label>
             <input type="file" id="templateInput" accept=".csv,.xlsx,text/csv" hidden>
             <div class="saved-templates-list" id="savedTemplatesList"></div>
           </div>
@@ -360,13 +360,13 @@
           <label class="layout-consent" style="margin-top:12px"><input type="checkbox" id="tplDeriveTaxes" checked> Calculate missing line CGST/SGST/IGST amounts when invoice footer matches</label>
         </div>
         <div class="card mapping-card" style="margin-top:15px">
-          <div class="card-title-row"><div><h2>Column mapping</h2><p>Map invoice fields to target columns, or enter fixed MediVision codes.</p></div><div class="action-btn-group"><button class="button button-secondary button-sm" id="autoMapBtn" type="button">Auto-map</button><button class="button button-secondary button-sm" id="setDefaultTplBtn" type="button">Set default</button><button class="button button-secondary button-sm danger-text" id="deleteTplBtn" type="button">Delete</button></div></div>
+          <div class="card-title-row"><div><h2>Column mapping</h2><p>Map invoice fields to target columns, or enter fixed MediVision codes.</p></div><div class="action-btn-group"><button class="button button-secondary button-sm" id="autoMapBtn" type="button" hidden data-admin>Auto-map</button><button class="button button-secondary button-sm" id="setDefaultTplBtn" type="button" hidden data-admin>Set default</button><button class="button button-secondary button-sm danger-text" id="deleteTplBtn" type="button" hidden data-admin>Delete</button></div></div>
           <div class="mapping-table-wrap"><table class="mapping-table"><thead><tr><th>CSV column</th><th>Fill from</th><th>Fixed value (optional)</th></tr></thead><tbody id="mappingRows"></tbody></table></div>
-          <div class="mapping-actions"><span class="muted small">Unmapped columns export blank. Never invent internal item codes.</span><button class="button button-primary" id="saveMappingBtn" type="button">Save template settings</button></div>
+          <div class="mapping-actions"><span class="muted small">Unmapped columns export blank. Never invent internal item codes.</span><button class="button button-primary" id="saveMappingBtn" type="button" hidden data-admin>Save template settings</button></div>
         </div>
       </section>
 
-      <footer class="app-footer"><span>MediFlow Purchase Scanner · v0.2</span><span>Accuracy first · Operator approval required before export.</span></footer>
+      <footer class="app-footer"><span>MediFlow Purchase Scanner · v0.6.0</span><span>Accuracy first · Operator approval required before export.</span></footer>
     </main>
   </div>
 

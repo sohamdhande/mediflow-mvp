@@ -9,6 +9,8 @@ services:
     envVars:
       - key: MEDIFLOW_TEMPORARY_STORAGE
         value: "true"
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
       - key: AI_PROVIDER
         value: gemini
       - key: GEMINI_MODEL

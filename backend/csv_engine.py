@@ -30,6 +30,13 @@ def parse_template_file(filename: str, raw: bytes) -> tuple[list[str], list[str]
                     continue
                 if len(headers) < 2:
                     raise ValueError("Template must have at least two columns.")
+                seen_headers: set[str] = set()
+                for h in headers:
+                    label = h.strip()
+                    if label in seen_headers:
+                        raise ValueError(f"Template contains duplicate column header: '{label}'.")
+                    if label:
+                        seen_headers.add(label)
                 values = [""] * len(headers)
                 missing = set(range(len(headers)))
                 continue
@@ -100,13 +107,18 @@ def _format_like_sample(value: Any, sample: str) -> str:
 def _get_field_value(source: str, header: dict[str, Any], item: dict[str, Any], supplier_code_map: dict[str, str]) -> Any:
     if not source or source == "blank":
         return ""
-    # Never copy invoice-level tax totals into round_off.
+    # Never copy a large invoice-level tax total (> ₹1) into round_off.
     if source == "header.round_off" and item and header.get("round_off"):
         ro = str(header.get("round_off") or "").strip().replace(",", "")
-        for tax_key in ("cgst_total", "sgst_total", "igst_total"):
-            tk = str(header.get(tax_key) or "").strip().replace(",", "")
-            if ro and tk and ro == tk:
-                return ""
+        try:
+            ro_large = abs(Decimal(ro)) > Decimal("1")
+        except Exception:
+            ro_large = False
+        if ro_large:
+            for tax_key in ("cgst_total", "sgst_total", "igst_total"):
+                tk = str(header.get(tax_key) or "").strip().replace(",", "")
+                if tk and ro == tk:
+                    return ""
     if source.startswith("header."):
         key = source.split(".", 1)[1]
         # Always export authoritative raw identifier (preserving '/', '-', leading zeros).

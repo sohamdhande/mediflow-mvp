@@ -3,6 +3,7 @@
   const DB_NAME = 'mediflow-vault';
   const STORE = 'snapshots';
   const SCHEMA_VERSION = 1;
+  const MAX_VAULT_BYTES = 16 * 1024 * 1024;
   const SEED_EPOCH = '2000-01-01T00:00:00.000000+00:00';
   let saveTimer = null;
   let persistRequested = false;
@@ -58,6 +59,27 @@
     }
   }
 
+  async function deleteRecord(username) {
+    if (!username) return;
+    const database = await openDb();
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = database.transaction(STORE, 'readwrite');
+        tx.objectStore(STORE).delete(recordKey(username));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } finally {
+      database.close();
+    }
+  }
+
+  async function clearUser(username) {
+    window.clearTimeout(saveTimer);
+    saveTimer = null;
+    await deleteRecord(username);
+  }
+
   function summarizeData(data) {
     if (!data || typeof data !== 'object') {
       return {suppliers: 0, templates: 0, layouts: 0, sessions: 0, groups: 0, items: 0};
@@ -103,6 +125,15 @@
       savedAt: new Date().toISOString(),
       data: snapshot,
     };
+    const sizeBytes = new Blob([JSON.stringify(record.data || {})]).size;
+    if (sizeBytes > MAX_VAULT_BYTES) {
+      const status = toStatus(record, {
+        sizeBytes,
+        error: 'Backup exceeds 16 MB auto-restore limit. Export a backup file or ask an admin for a DB backup.',
+      });
+      onStatus?.(status);
+      return status;
+    }
     await writeRecord(username, record);
     const status = toStatus(record);
     onStatus?.(status);
@@ -144,7 +175,12 @@
     if (!username) return;
     window.clearTimeout(saveTimer);
     saveTimer = window.setTimeout(() => {
-      saveFromServer(username, apiFetch, onStatus).catch(() => {});
+      saveFromServer(username, apiFetch, onStatus).catch((err) => {
+        onStatus?.({
+          available: true,
+          error: `Device backup failed: ${err?.message || 'Unable to save snapshot.'}`,
+        });
+      });
     }, delayMs);
   }
 
@@ -200,6 +236,7 @@
     syncOnStartup,
     scheduleSave,
     saveFromServer,
+    clearUser,
     exportBackupFile,
     importBackupFile,
   };

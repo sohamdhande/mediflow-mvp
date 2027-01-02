@@ -680,7 +680,7 @@ def _claim_batches(session_id: str | None, group_id: str | None, batch_id: str |
         return jobs
 
 
-def _commit_batches(jobs: list[dict[str, Any]], results: list[Any]) -> list[dict[str, Any]]:
+def _commit_batches(jobs: list[dict[str, Any]], results: list[Any], *, provider: str | None = None, model: str | None = None) -> list[dict[str, Any]]:
     outcomes = []
     with db.get_conn(write=True) as conn:
         changed = set()
@@ -701,8 +701,10 @@ def _commit_batches(jobs: list[dict[str, Any]], results: list[Any]) -> list[dict
                 outcomes.append({"status": "succeeded", "items": len(result[0].items) if result else 0})
             except AIExtractionError as exc:
                 conn.execute("ROLLBACK TO batch")
-                conn.execute("""UPDATE extraction_batches SET status='failed', error_message=?, raw_response_json=?,
-                                finished_at=? WHERE id=?""", (str(exc), exc.raw_text, db.utc_now(), bid))
+                conn.execute("""UPDATE extraction_batches SET status='failed',
+                                provider=COALESCE(?, provider), model=COALESCE(?, model),
+                                error_message=?, raw_response_json=?, finished_at=? WHERE id=?""",
+                             (provider, model, str(exc), exc.raw_text, db.utc_now(), bid))
                 outcomes.append({"status": "failed", "error": str(exc)})
             finally:
                 conn.execute("RELEASE batch")
@@ -716,6 +718,8 @@ def _run_extraction(*, session_id: str | None = None, group_id: str | None = Non
     jobs = _claim_batches(session_id, group_id, batch_id)
     if not jobs:
         return []
+    used_provider: str | None = str(ai_cfg.get("provider")) if ai_cfg and ai_cfg.get("provider") else None
+    used_model: str | None = str(ai_cfg.get("model")) if ai_cfg and ai_cfg.get("model") else None
 
     def run(job: dict[str, Any]):
         if not job["pages"]:
@@ -733,12 +737,15 @@ def _run_extraction(*, session_id: str | None = None, group_id: str | None = Non
     try:
         if any(job["pages"] for job in jobs):
             with client_scope(ai_client, ai_cfg) as (client, cfg):
+                used_provider = str(cfg.get("provider")) if cfg.get("provider") else used_provider
+                used_model = str(cfg.get("model")) if cfg.get("model") else used_model
                 results = ordered_jobs(run, jobs)
         else:
             results = [None] * len(jobs)
-        return _commit_batches(jobs, results)
+        return _commit_batches(jobs, results, provider=used_provider, model=used_model)
     except Exception:
-        _commit_batches(jobs, [AIExtractionError("Extraction interrupted. Check settings and retry.")] * len(jobs))
+        _commit_batches(jobs, [AIExtractionError("Extraction interrupted. Check settings and retry.")] * len(jobs),
+                        provider=used_provider, model=used_model)
         raise
 
 
@@ -1796,12 +1803,14 @@ def require_editable(conn: Any, group_id: str):
     return group
 
 
-def apply_layout(group_id, photo_id, decision, user):
+def apply_layout(group_id, photo_id, decision, user, *, user_role: str = "operator"):
     """Remap a saved positional grid without a provider call or overwriting manual rows."""
     from backend import column_mapper as mapper
     from backend.critical_fields import validate_gstin_checksum
     from backend.schemas import TableGridResponse
 
+    if decision.remember and user_role != "admin":
+        raise HTTPException(403, "Only admins can save shared column layouts.")
     keys = decision.keys
     if mapper.ambiguous(keys) or any(k not in mapper.CHOICES for k in keys) or "item_name" not in keys:
         raise HTTPException(422, "Map one product description and use each field only once.")

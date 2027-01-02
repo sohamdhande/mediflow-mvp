@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+APP_VERSION = "0.6.0"
 ROOT = Path(__file__).resolve().parents[1]
 FRONTEND_DIR = ROOT / "frontend"
 TEMPLATES_DIR = ROOT / "templates"

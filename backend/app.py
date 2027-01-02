@@ -29,6 +29,7 @@ from backend.auth import (
     get_session,
     load_users,
     record_login_failure,
+    require_admin,
     require_user,
     set_session_cookie,
     verify_same_origin,
@@ -106,7 +107,7 @@ def _run_retention_cleanup() -> None:
             pass
 
 
-app = FastAPI(title="MediFlow Purchase Scanner", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="MediFlow Purchase Scanner", version=config.APP_VERSION, lifespan=lifespan)
 
 
 class LoginPayload(BaseModel):
@@ -285,7 +286,7 @@ def health(request: Request) -> dict[str, Any]:
     configured = valid_provider and config.has_real_api_key(cfg.get("api_key"))
     payload: dict[str, Any] = {
         "status": "ok",
-        "version": "0.2.0",
+        "version": config.APP_VERSION,
         "ai_provider": provider,
         "ai_configured": configured,
         "model": cfg.get("model"),
@@ -1063,6 +1064,7 @@ def acknowledge_issue_route(
         row = conn.execute("SELECT group_id, code FROM validation_issues WHERE id = ?", (issue_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Validation issue not found.")
+        pipeline.require_editable(conn, row["group_id"])
         if row["code"] == "OCR_AI_CONFLICT":
             raise HTTPException(409, "Choose the printed value or keep the invoice header in OCR evidence.")
         if row["code"] in CORRECTION_REQUIRED:
@@ -1096,7 +1098,7 @@ def item_source(item_id: str, _user: dict[str, str] = Depends(scan_user)):
 def map_invoice_columns(group_id: str, photo_id: str, payload: LayoutDecision, request: Request,
                         user: dict[str, str] = Depends(scan_user)):
     verify_same_origin(request)
-    return pipeline.apply_layout(group_id, photo_id, payload, user["username"])
+    return pipeline.apply_layout(group_id, photo_id, payload, user["username"], user_role=user.get("role", "operator"))
 
 
 @app.post("/api/groups/{group_id}/approve")
@@ -1133,8 +1135,11 @@ def approve_group_route(
             )
             conn.execute("UPDATE invoice_groups SET status = 'approved', updated_at = ? WHERE id = ?", (now, group_id))
             if payload.remember_supplier:
-                from backend.supplier_memory import learn_from_approval
-                learned = learn_from_approval(conn, group_id, user["username"])
+                if user.get("role") == "admin":
+                    from backend.supplier_memory import learn_from_approval
+                    learned = learn_from_approval(conn, group_id, user["username"])
+                else:
+                    learned = {"learned": False, "reason": "Only admins can update shared supplier memory."}
     # Keep newly discovered issues visible even when approval was declined.
     if not has_rows:
         raise HTTPException(409, "Invoice has no medicine rows.")
@@ -1175,25 +1180,37 @@ def apply_supplier_route(
 
 # --- CSV / Excel Export & Preview ---
 
-def _resolve_group_export_context(group_id: str, template_id: str | None) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
-    group = db.get_group_detail(group_id)
-    if not group:
-        raise HTTPException(status_code=404, detail="Invoice group not found.")
-    tpl_id = template_id or group.get("template_id")
-    with db.get_conn() as conn:
-        trow = conn.execute("SELECT * FROM csv_templates WHERE id = ?", (tpl_id,)).fetchone() if tpl_id else None
+def _resolve_group_export_context(
+    group_id: str,
+    template_id: str | None,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+    def _load(c: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+        grow = c.execute("SELECT * FROM invoice_groups WHERE id = ?", (group_id,)).fetchone()
+        if not grow:
+            raise HTTPException(status_code=404, detail="Invoice group not found.")
+        group = db._load_group_detail(c, grow)
+        tpl_id = template_id or group.get("template_id")
+        trow = c.execute("SELECT * FROM csv_templates WHERE id = ?", (tpl_id,)).fetchone() if tpl_id else None
         if template_id and not trow:
             raise HTTPException(404, "Template not found.")
         if not trow:
-            trow = conn.execute("SELECT * FROM csv_templates ORDER BY is_default DESC, created_at ASC LIMIT 1").fetchone()
+            trow = c.execute("SELECT * FROM csv_templates ORDER BY is_default DESC, created_at ASC LIMIT 1").fetchone()
         if not trow:
             raise HTTPException(status_code=400, detail="No CSV template configured.")
         template = db.serialize_template(trow)
         supplier = None
         if group.get("supplier_id"):
-            srow = conn.execute("SELECT * FROM suppliers WHERE id = ?", (group["supplier_id"],)).fetchone()
+            srow = c.execute("SELECT * FROM suppliers WHERE id = ?", (group["supplier_id"],)).fetchone()
             supplier = db.serialize_supplier(srow) if srow else None
-    return group, template, supplier
+        return group, template, supplier
+
+    if conn is not None:
+        return _load(conn)
+    with db.get_conn() as read_conn:
+        read_conn.execute("BEGIN")
+        return _load(read_conn)
 
 
 @app.post("/api/groups/{group_id}/preview-export")
@@ -1230,39 +1247,42 @@ def export_group_route(
     user: dict[str, str] = Depends(scan_user),
 ) -> Response:
     verify_same_origin(request)
-    # Revalidate older approvals with the current policy. Commit new findings
-    # even when export is refused, so the operator can see what needs fixing.
+    # Revalidate, check approval, and archive atomically on one write connection.
+    # Commit newly discovered issues even when export is refused so operators see them.
+    refusal: HTTPException | None = None
+    exp: dict[str, Any] | None = None
     with db.get_conn(write=True) as conn:
         previous = conn.execute("SELECT status FROM invoice_groups WHERE id=?", (group_id,)).fetchone()
         if previous and previous["status"] in ("approved", "exported"):
             pipeline._validate_in_conn(conn, group_id)
             conn.execute("UPDATE invoice_groups SET status=? WHERE id=? AND status='verified'",
                          (previous["status"], group_id))
-    # Serialize approval check and archival with edits so stale snapshots cannot regain approval.
-    with db.get_conn(write=True) as conn:
-        group, template, supplier = _resolve_group_export_context(group_id, template_id)
+        group, template, supplier = _resolve_group_export_context(group_id, template_id, conn=conn)
         if template_id and template_id != group["template_id"]:
-            raise HTTPException(409, "Select this template and approve the invoice before export.")
-        if group["is_non_invoice"] or any(b["status"] != "succeeded" for b in group["batches"]):
-            raise HTTPException(status_code=409, detail="Export blocked: finish extraction first.")
-        if not group.get("items"):
-            raise HTTPException(status_code=400, detail="Export blocked: invoice has no medicine items.")
-        if any(not issue["acknowledged"] for issue in group["issues"]):
-            raise HTTPException(409, "Export blocked: resolve all outstanding review issues.")
-        if group["status"] not in ("approved", "exported"):
-            raise HTTPException(status_code=409, detail="Export blocked: approve the invoice after operator review before exporting.")
-
-        exp = csv_engine.generate_and_store_export(
-            group_id=group_id,
-            template=template,
-            header=group.get("header") or {},
-            items=group.get("items") or [],
-            supplier=supplier,
-            generated_by=user["username"],
-            file_format=format,
-            partial=bool(group.get("missing_pages")),
-            conn=conn,
-        )
+            refusal = HTTPException(409, "Select this template and approve the invoice before export.")
+        elif group["is_non_invoice"] or any(b["status"] != "succeeded" for b in group["batches"]):
+            refusal = HTTPException(status_code=409, detail="Export blocked: finish extraction first.")
+        elif not group.get("items"):
+            refusal = HTTPException(status_code=400, detail="Export blocked: invoice has no medicine items.")
+        elif any(not issue["acknowledged"] for issue in group["issues"]):
+            refusal = HTTPException(409, "Export blocked: resolve all outstanding review issues.")
+        elif group["status"] not in ("approved", "exported"):
+            refusal = HTTPException(status_code=409, detail="Export blocked: approve the invoice after operator review before exporting.")
+        else:
+            exp = csv_engine.generate_and_store_export(
+                group_id=group_id,
+                template=template,
+                header=group.get("header") or {},
+                items=group.get("items") or [],
+                supplier=supplier,
+                generated_by=user["username"],
+                file_format=format,
+                partial=bool(group.get("missing_pages")),
+                conn=conn,
+            )
+    if refusal is not None:
+        raise refusal
+    assert exp is not None
     return Response(
         content=exp["content"],
         media_type=exp["media_type"],
@@ -1301,7 +1321,7 @@ def upload_template_route(
     name: str | None = Form(default=None),
     supplier_id: str | None = Form(default=None),
     is_default: bool = Form(default=False),
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(require_admin),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     fname = file.filename or "template.csv"
@@ -1372,7 +1392,7 @@ def update_template_route(
     template_id: str,
     payload: SaveTemplateMappingRequest,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(require_admin),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     with db.get_conn(write=True) as conn:
@@ -1418,7 +1438,7 @@ def update_template_route(
 def delete_template_route(
     template_id: str,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(require_admin),
 ) -> dict[str, str]:
     verify_same_origin(request)
     with db.get_conn(write=True) as conn:
@@ -1473,7 +1493,7 @@ def update_saved_layout_route(
     layout_fingerprint: str,
     payload: SavedLayoutUpdate,
     request: Request,
-    user: dict[str, str] = Depends(require_user),
+    user: dict[str, str] = Depends(require_admin),
 ) -> dict[str, Any]:
     from backend import column_mapper
 
@@ -1507,7 +1527,7 @@ def delete_saved_layout_route(
     gstin: str,
     layout_fingerprint: str,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(require_admin),
 ) -> dict[str, str]:
     verify_same_origin(request)
     clean_gstin = gstin.strip().upper()
@@ -1547,7 +1567,7 @@ def _check_supplier(conn: sqlite3.Connection, payload: SupplierProfileRequest, g
 def create_supplier_route(
     payload: SupplierProfileRequest,
     request: Request,
-    user: dict[str, str] = Depends(require_user),
+    user: dict[str, str] = Depends(require_admin),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     sid = db.new_id("sup")
@@ -1586,7 +1606,7 @@ def update_supplier_route(
     supplier_id: str,
     payload: SupplierProfileRequest,
     request: Request,
-    user: dict[str, str] = Depends(require_user),
+    user: dict[str, str] = Depends(require_admin),
 ) -> dict[str, Any]:
     verify_same_origin(request)
     gstin = norm_gstin(payload.gstin) or None
@@ -1637,7 +1657,7 @@ def update_supplier_route(
 def delete_supplier_route(
     supplier_id: str,
     request: Request,
-    _user: dict[str, str] = Depends(require_user),
+    _user: dict[str, str] = Depends(require_admin),
 ) -> dict[str, str]:
     verify_same_origin(request)
     with db.get_conn(write=True) as conn:
@@ -1802,9 +1822,7 @@ async def sync_restore_route(request: Request, user: dict[str, str] = Depends(re
 
 
 @app.get("/api/backup/db")
-def backup_database_route(_user: dict[str, str] = Depends(require_user)) -> FileResponse:
-    if _user.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Admin access required for database backups.")
+def backup_database_route(_user: dict[str, str] = Depends(require_admin)) -> FileResponse:
     db_path = db.get_db_path()
     if not db_path.is_file():
         raise HTTPException(status_code=404, detail="Database file not initialized yet.")
@@ -1815,6 +1833,11 @@ def backup_database_route(_user: dict[str, str] = Depends(require_user)) -> File
             dest = sqlite3.connect(snapshot)
             try:
                 source.backup(dest)
+                # Never include active session tokens in downloaded backups.
+                if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_sessions'").fetchone():
+                    dest.execute("DELETE FROM auth_sessions")
+                    dest.commit()
+                    dest.execute("VACUUM")
             finally:
                 dest.close()
         return FileResponse(snapshot, media_type="application/octet-stream", filename="mediflow_backup.db",
